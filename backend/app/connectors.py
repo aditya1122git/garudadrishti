@@ -8,7 +8,7 @@ import random
 import re
 import time
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 from xml.etree import ElementTree
@@ -55,14 +55,20 @@ NEWS_SEARCH_QUERIES = (
     '"सम्राट चौधरी" OR "बिहार भाजपा" OR "बिहार सरकार"',
 )
 
-YOUTUBE_SEARCH_TERMS = (
-    'Bihar',
-    'बिहार',
-    'Bihar News',
-    'Samrat Choudhary',
-    'Bihar BJP',
-    'Bihar Government',
-    'NDA Bihar',
+# YouTube's search.list endpoint returned zero rows for the previous long
+# pipe-separated expression, even while a plain Bihar search returned a full
+# page for the same time window. Keep discovery deliberately broad and stable;
+# the complete editable/project keyword set is still applied to each video's
+# full title + description below before it is stored.
+YOUTUBE_SEARCH_TERMS = ('Samrat Choudhary', 'Samrat Chaudhary')
+YOUTUBE_SEARCH_GROUPS = (
+    YOUTUBE_SEARCH_TERMS,
+    ('सम्राट चौधरी', 'CM Samrat', 'मुख्यमंत्री सम्राट'),
+    ('Bihar', 'बिहार', 'Bihar News'),
+    ('Bihar Government', 'बिहार सरकार', 'Bihar BJP', 'बिहार भाजपा'),
+    ('Bhagalpur', 'भागलपुर', 'Munger', 'मुंगेर'),
+    ('Patna', 'पटना', 'Magadh', 'मगध', 'Gaya', 'गया'),
+    ('Tirhut', 'तिरहुत', 'Muzaffarpur', 'मुजफ्फरपुर'),
 )
 
 X_SEARCH_GROUPS = (
@@ -311,30 +317,33 @@ async def youtube_posts(client, secret, keywords, since, project_keywords=()):
     # YouTube returns an empty result set for very large OR expressions even
     # though compact entity searches work. Use one stable discovery query;
     # the complete editable keyword set still filters returned video titles.
-    # Keep the stable Bihar discovery query and add a bounded selection from
-    # the active project. A very large YouTube OR expression returns no rows.
-    query_terms = list(dict.fromkeys([*YOUTUBE_SEARCH_TERMS, *list(project_keywords)[:6]]))
+    # Do not append project expressions here. Even a relatively short chain of
+    # pipe-separated project phrases can make search.list return an empty page.
+    # All projects are covered by the broad Bihar discovery query and by the
+    # title/description keyword check performed after metadata is fetched.
+    # Rotate focused query families instead of submitting one broad expression
+    # that YouTube may rank away from relevant results. The cursor is encrypted
+    # back into the credential after each run, so coverage expands without
+    # multiplying the expensive search.list calls in a 15-minute cycle.
+    cursor = int(secret.get('youtube_query_cursor', -1))
+    cursor = (cursor + 1) % len(YOUTUBE_SEARCH_GROUPS)
+    secret['youtube_query_cursor'] = cursor
+    query_terms = list(YOUTUBE_SEARCH_GROUPS[cursor])
+    # A query family is revisited after several scheduler cycles. Always retain
+    # a 24-hour discovery overlap so posts published between two visits to the
+    # same family are not skipped; Mongo's unique index removes repeats.
+    discovery_since = min(since, datetime.now(timezone.utc) - timedelta(hours=24))
     search_params = dict(
         part='snippet', type='video', order='date', maxResults=50,
-        q='|'.join(query_terms), publishedAfter=since.isoformat().replace('+00:00', 'Z'),
+        q='|'.join(query_terms), publishedAfter=discovery_since.isoformat().replace('+00:00', 'Z'),
     )
-    # search.list returns at most 50 rows per response. Exhaust pageToken so a
-    # busy 15-minute interval is not silently truncated to its first 50 videos.
-    page_token = None
-    seen_page_tokens = set()
-    while True:
-        data = await youtube_get('search', {
-            **search_params, **({'pageToken': page_token} if page_token else {}),
-        })
-        for item in data.get('items', []):
-            video_id = item.get('id', {}).get('videoId')
-            if video_id:
-                videos[video_id] = {'general-search'}
-        next_page_token = str(data.get('nextPageToken') or '').strip()
-        if not next_page_token or next_page_token in seen_page_tokens:
-            break
-        seen_page_tokens.add(next_page_token)
-        page_token = next_page_token
+    # One search page costs 100 quota units. Keep one page per run so the
+    # 15-minute schedule remains inside the usual 10k/day YouTube allowance.
+    data = await youtube_get('search', search_params)
+    for item in data.get('items', []):
+        video_id = item.get('id', {}).get('videoId')
+        if video_id:
+            videos[video_id] = {f'query-group-{cursor}'}
     # Fetch stable video metadata in batches. Discovery, storage and sentiment
     # use the complete public title + description text.
     ids = list(videos)

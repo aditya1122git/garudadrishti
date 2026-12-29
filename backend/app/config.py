@@ -46,6 +46,11 @@ class Config(BaseSettings):
     gemini_model: str = 'gemini-3.5-flash-lite'
     hf_confidence_threshold: float = 0.80
     gemini_concurrency: int = 2
+    gemini_rpm_limit: int = 15
+    gemini_daily_request_limit: int = 500
+    gemini_content_model: str = 'gemini-3.1-flash-lite'
+    gemini_content_rpm_limit: int = 10
+    gemini_content_daily_request_limit: int = 500
     enabled_platforms: str = 'facebook,instagram,x,youtube,news,reddit'
     apify_api_token: str = ''
     youtube_api_key: str = ''
@@ -85,7 +90,11 @@ class Config(BaseSettings):
         if not 1 <= self.hf_cpu_threads <= 32:
             raise ValueError('HF_CPU_THREADS must be 1..32')
         if (not 0 <= self.hf_confidence_threshold <= 1
-                or not 1 <= self.gemini_concurrency <= 8):
+                or not 1 <= self.gemini_concurrency <= 8
+                or not 1 <= self.gemini_rpm_limit <= 15
+                or not 1 <= self.gemini_daily_request_limit <= 500
+                or not 1 <= self.gemini_content_rpm_limit <= 15
+                or not 1 <= self.gemini_content_daily_request_limit <= 500):
             raise ValueError('Invalid classifier threshold/concurrency')
         if not 1 <= self.youtube_initial_lookback_days <= 30:
             raise ValueError('Invalid YouTube search coverage settings')
@@ -96,7 +105,7 @@ class Config(BaseSettings):
         if self.hf_device not in ('cpu', 'cuda', 'mps'):
             raise ValueError('HF_DEVICE must be cpu, cuda, or mps')
         if not all(value.strip() for value in (
-            self.hf_model, self.hf_revision, self.gemini_model,
+            self.hf_model, self.hf_revision, self.gemini_model, self.gemini_content_model,
         )):
             raise ValueError('HF and Gemini model names/revisions are required')
         return self

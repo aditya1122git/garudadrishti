@@ -12,10 +12,10 @@ from .config import (config, DEFAULT_AUTOMATION_START_HOUR, DEFAULT_AUTOMATION_E
                      DEFAULT_AUTOMATION_START_MINUTE, DEFAULT_AUTOMATION_END_MINUTE)
 from .models import now
 from .connectors import BIHAR_DISCOVERY_TERMS, apify_posts, google_news_posts, youtube_posts, request
-from .sentiment import classifier
+from .sentiment import bihar_neutral_review, classifier, correction_text_key
 
 YOUTUBE_CONTENT_SCOPE = 'youtube-title-description-v3'
-YOUTUBE_SEARCH_STRATEGY = 'keyword-title-description-v4'
+YOUTUBE_SEARCH_STRATEGY = 'rotating-keyword-title-description-v6'
 YOUTUBE_CLASSIFICATION_DESCRIPTION_CHARS = 1200
 POST_SCOPE = {'$or': [{'platform': {'$ne': 'youtube'}}, {'demo': True}, {'content_scope': YOUTUBE_CONTENT_SCOPE}]}
 
@@ -342,7 +342,9 @@ async def settings(db):
     }
 
 async def audit(db, user, action, meta=None):
-    await db.audit_logs.insert_one(dict(user_id=str(user['_id']), action=action, timestamp=now(), meta=meta or {}))
+    actor = user.get('name') or user.get('email', '').split('@')[0]
+    await db.audit_logs.insert_one(dict(user_id=str(user['_id']), actor=actor, action=action,
+                                        timestamp=now(), meta=meta or {}))
 
 async def statuses(db):
     credentials = {c['platform']: c async for c in db.platform_credentials.find({}, {'encrypted_api_key': 0})}
@@ -486,7 +488,7 @@ async def notify_negative_posts(db, client):
         content = ' '.join(str(post_row.get('content') or '').split())[:800]
         platform = str(post_row.get('platform') or 'unknown')
         link_label = _telegram_link_label(platform)
-        message = (f'<b>🚨 SamratChoudhary Ji negative post</b>\n\n'
+        message = (f'<b>🚨 Bihar negative post</b>\n\n'
                    f'<b>Platform:</b> {html_escape(platform.title())}\n'
                    f'<b>Author:</b> {html_escape(str(post_row.get("author") or "Unknown"))}\n'
                    f'<b>Confidence:</b> {confidence}%\n\n'
@@ -643,6 +645,7 @@ async def sync(db, client, platforms=None):
                     'platform': {'$in': enabled},
                     'demo': False,
                     'classification_status': {'$ne': 'excluded_no_text'},
+                    'classification_feedback': {'$exists': False},
                 }).limit(200).to_list(200)
                 size = config().hf_batch_size
                 for offset in range(0, len(posts), size):
@@ -650,7 +653,7 @@ async def sync(db, client, platforms=None):
                     inputs = [(p, _text_for_classification(p)) for p in batch]
                     blank_posts = [p for p, text in inputs if not text.strip()]
                     for p in blank_posts:
-                        await db.posts.update_one({'_id': p['_id']}, {
+                        await db.posts.update_one({'_id': p['_id'], 'classification_feedback': {'$exists': False}}, {
                             '$set': {
                                 'classification_status': 'excluded_no_text',
                                 'classification_error': (
@@ -663,10 +666,31 @@ async def sync(db, client, platforms=None):
                     valid = [(p, text) for p, text in inputs if text.strip()]
                     if not valid:
                         continue
+                    keys = [correction_text_key(text) for _, text in valid]
+                    feedback = defaultdict(set)
+                    async for example in db.posts.find({
+                        'demo': False, 'classification_feedback.text_key': {'$in': keys},
+                        'classification_feedback.relevance': 'relevant',
+                    }, {'classification_feedback': 1}):
+                        correction = example['classification_feedback']
+                        if correction['text_key']:
+                            feedback[correction['text_key']].add(correction['label'])
                     results = await engine.classify([text for _, text in valid])
-                    for (p, _), r in zip(valid, results, strict=True):
+                    for (p, text), key, r in zip(valid, keys, results, strict=True):
+                        update_filter = {'_id': p['_id'], 'classification_feedback': {'$exists': False}}
+                        if len(feedback[key]) == 1:
+                            r.sentiment = next(iter(feedback[key]))
+                            r.reason = 'Matched the text of a human-reviewed post.'
+                            r.model_used = 'human-feedback-match'
+                            r.confidence, r.pending, r.review_required = 1, False, False
+                        elif r.sentiment == 'neutral' and not r.pending and r.hf_label in (None, 'neutral'):
+                            review = bihar_neutral_review(text, p['platform'])
+                            if review:
+                                r.sentiment, r.reason = review
+                                r.model_used = 'bihar-public-impact-rules'
+                                r.confidence = .85
                         if r.pending:
-                            await db.posts.update_one({'_id': p['_id']}, {
+                            await db.posts.update_one(update_filter, {
                                 '$set': {
                                     'classification_status': 'awaiting_gemini',
                                     'hf_candidate': r.model_dump(),
@@ -688,13 +712,13 @@ async def sync(db, client, platforms=None):
                             hf_confidence=r.hf_confidence,
                             language=r.language, targets=r.targets,
                             review_required=r.review_required, classified_at=now()), 'classification_status': 'classified',
-                            'sentiment_schema_version': 7}
+                            'sentiment_schema_version': 10}
                         if notification:
                             update_fields['telegram_notification'] = notification
                         unset_fields = {'classification_error': '', 'hf_candidate': ''}
                         if r.sentiment != 'negative':
                             unset_fields['telegram_notification'] = ''
-                        await db.posts.update_one({'_id': p['_id']}, {
+                        await db.posts.update_one(update_filter, {
                             '$set': update_fields, '$unset': unset_fields,
                         })
                     # Deliver newly classified negatives immediately after each batch.

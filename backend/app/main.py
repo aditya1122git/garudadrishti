@@ -16,7 +16,7 @@ from pymongo.errors import DuplicateKeyError
 from beanie import init_beanie
 from motor.motor_asyncio import AsyncIOMotorClient
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from fastapi import FastAPI, Depends, HTTPException, Query, Request
+from fastapi import FastAPI, Depends, HTTPException, Query, Request, File, Form, UploadFile
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
@@ -26,7 +26,7 @@ from .config import (config, APIFY_SYNC_INTERVAL_HOURS, DEFAULT_AUTOMATION_START
                      DEFAULT_AUTOMATION_END_HOUR, DEFAULT_AUTOMATION_START_MINUTE,
                      DEFAULT_AUTOMATION_END_MINUTE)
 from .connectors import _author_name, NEWS_CHANNELS, canonical_news_source
-from .sentiment import classifier_status
+from .sentiment import classifier_status, correction_text_key
 from .models import DOCUMENTS, now, Platform, Label
 from .services import (POST_SCOPE, KEYWORDS, DEFAULT_KEYWORD_VARIANTS, DEFAULT_X_USERNAMES,
                        MONITORING_PROJECTS, DEFAULT_MONITORING_PROJECT, PLATFORMS,
@@ -34,8 +34,18 @@ from .services import (POST_SCOPE, KEYWORDS, DEFAULT_KEYWORD_VARIANTS, DEFAULT_X
                        YOUTUBE_SEARCH_STRATEGY, analytics_platforms, today, bounds, settings, encrypt,
                        reporting_day, reporting_days, audit, statuses, seed, sync, scheduled_sync, sync_running)
 from .reporting import build_sentiment_pdf
+from .content_ai import ContentAI
+from .services import _text_for_classification, rollup
 
 logger = logging.getLogger(__name__)
+_content_ai = None
+
+
+def content_ai():
+    global _content_ai
+    if _content_ai is None:
+        _content_ai = ContentAI(config())
+    return _content_ai
 
 TOPIC_RULES = (
     ('Samrat Choudhary', r'samrat\s*(?:choudhary|chaudhary)|सम्राट\s*चौधरी'),
@@ -110,6 +120,15 @@ async def project_rollup_rows(database, start_day, end_day, selected_platforms, 
     ]
 
 
+def conversation_topics(text):
+    topics = {label for label, pattern in TOPIC_RULES if re.search(pattern, text, re.I)}
+    for hashtag in re.findall(r'#([A-Za-z0-9_\u0900-\u097f]+)', text):
+        normalized = hashtag.casefold().replace('_', '')
+        if normalized not in TOPIC_STOP_HASHTAGS and len(normalized) >= 3:
+            topics.add('#' + hashtag.replace('_', ' '))
+    return sorted(topics or {'Other'}, key=lambda topic: (topic.casefold(), topic))[:6]
+
+
 async def conversation_insights(database, start, end, selected_platforms, project_id):
     """Build deterministic topic and X-author summaries from stored posts."""
     sentiment_keys = ('positive', 'negative', 'neutral', 'mixed')
@@ -126,15 +145,8 @@ async def conversation_insights(database, start, end, selected_platforms, projec
         topic_query = {'$and': [topic_query, project_clause]}
     async for row in database.posts.find(topic_query, {'content': 1, 'sentiment.label': 1}):
         text = str(row.get('content') or '')
-        topics = {label for label, pattern in TOPIC_RULES if re.search(pattern, text, re.I)}
-        for hashtag in re.findall(r'#([A-Za-z0-9_\u0900-\u097f]+)', text):
-            normalized = hashtag.casefold().replace('_', '')
-            if normalized not in TOPIC_STOP_HASHTAGS and len(normalized) >= 3:
-                topics.add('#' + hashtag.replace('_', ' '))
-        if not topics:
-            topics = {'Other'}
         label = (row.get('sentiment') or {}).get('label')
-        for topic in sorted(topics, key=str.casefold)[:6]:
+        for topic in conversation_topics(text):
             topic_stats[topic]['count'] += 1
             if label in sentiment_keys:
                 topic_stats[topic][f'{label}_count'] += 1
@@ -481,7 +493,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title='JanNetra', version='1.0.0', lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=config().allowed_origins.split(','), allow_methods=['GET', 'POST', 'PUT'],
+app.add_middleware(CORSMiddleware, allow_origins=config().allowed_origins.split(','), allow_methods=['GET', 'POST', 'PUT', 'DELETE'],
                    allow_headers=['Authorization', 'Content-Type'])
 oauth = OAuth2PasswordBearer(tokenUrl='/api/auth/token')
 
@@ -672,8 +684,7 @@ async def overview(platform: Platform | None = None, day: date | None = None, us
 async def posts(q: str = Query('', max_length=200), platform: Platform | None = None, sentiment: Label | None = None,
                 day: date | None = None, sort: Literal['recency', 'engagement'] = 'recency',
                 page: int = Query(1, ge=1, le=10000), page_size: int = Query(20, ge=1, le=50),
-                user=Depends(current_user)):
-    import re
+                topic: str = Query('', max_length=10000), user=Depends(current_user)):
     included = analytics_platforms()
     query = {**POST_SCOPE, 'platform': platform if platform in included else {'$in': included if platform is None else []}, 'demo': config().seed_mock_data}
     if q:
@@ -689,9 +700,82 @@ async def posts(q: str = Query('', max_length=200), platform: Platform | None = 
         query['sentiment.label'] = sentiment
     if day:
         query['published_day'] = day.isoformat()
-    rows = await db().posts.find(query).sort([('engagement_score' if sort == 'engagement' else 'published_at', -1), ('_id', -1)]).skip((page - 1) * page_size).limit(page_size).to_list(page_size)
+    if topic:
+        query['published_day'] = day.isoformat() if day else today()
+        if not sentiment:
+            query['sentiment.label'] = {'$in': ['positive', 'negative', 'neutral', 'mixed']}
+        matching = [
+            row['_id'] async for row in db().posts.find(query, {'content': 1})
+            if topic in conversation_topics(str(row.get('content') or ''))
+        ]
+        query['_id'] = {'$in': matching}
+    rows = await db().posts.find(query, {'ai_summary': 0}).sort([('engagement_score' if sort == 'engagement' else 'published_at', -1), ('_id', -1)]).skip((page - 1) * page_size).limit(page_size).to_list(page_size)
     await audit(db(), user, 'view.posts', {'platform': platform, 'sentiment': sentiment, 'page': page, 'page_size': page_size})
     return serialize({'items': rows, 'total': await db().posts.count_documents(query), 'page': page, 'page_size': page_size})
+
+
+class ClassificationCorrection(BaseModel):
+    label: Label
+    severity: Literal['low', 'medium', 'high'] | None = None
+    relevance: Literal['relevant', 'noise']
+    reason: str = Field(default='', max_length=300)
+
+
+@app.put('/api/posts/{post_id}/classification')
+async def correct_classification(post_id: str, value: ClassificationCorrection, user=Depends(admin)):
+    if not ObjectId.is_valid(post_id):
+        raise HTTPException(422, 'Invalid post id')
+    database = db()
+    query = {'_id': ObjectId(post_id), **POST_SCOPE, 'demo': config().seed_mock_data}
+    post = await database.posts.find_one(query)
+    if not post:
+        raise HTTPException(404, 'Post not found')
+    old = post.get('sentiment') or {}
+    previous_feedback = post.get('classification_feedback')
+    feedback = {
+        **value.model_dump(),
+        'reason': value.reason.strip(),
+        'original_label': previous_feedback.get('original_label') if previous_feedback else old.get('label'),
+        'text_key': correction_text_key(_text_for_classification(post)),
+        'corrected_at': now(),
+    }
+    query['classification_feedback'] = previous_feedback
+    query['sentiment'] = post.get('sentiment')
+    update = {'$set': {
+        'sentiment': {**old, 'label': value.label, 'confidence': 1, 'reason': feedback['reason'] or 'Human-reviewed sentiment.',
+                      'model_used': 'human-review', 'review_required': False, 'classified_at': now()},
+        'classification_feedback': feedback, 'classification_status': 'classified',
+        'sentiment_schema_version': 10,
+    }, '$unset': {'classification_error': '', 'hf_candidate': ''}}
+    if (value.label != 'negative' or value.relevance == 'noise') and (
+        (post.get('telegram_notification') or {}).get('status') == 'pending'
+    ):
+        query['telegram_notification.status'] = 'pending'
+        update['$unset']['telegram_notification'] = ''
+    if not (await database.posts.update_one(query, update)).matched_count:
+        raise HTTPException(409, 'The post changed. Reopen it and retry.')
+    await audit(database, user, 'posts.correct_classification', {
+        'post_id': post_id, 'previous_label': old.get('label'), **value.model_dump(),
+    })
+    await rollup(database)
+    return {'label': value.label}
+
+
+@app.post('/api/posts/{post_id}/replies')
+async def post_replies(post_id: str, user=Depends(current_user)):
+    try:
+        oid = ObjectId(post_id)
+    except Exception:
+        raise HTTPException(422, 'Invalid post id') from None
+    row = await db().posts.find_one({'_id': oid, **POST_SCOPE}, {'content': 1, 'platform': 1})
+    if not row:
+        raise HTTPException(404, 'Post not found')
+    try:
+        replies = await content_ai().replies(row)
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from None
+    await audit(db(), user, 'posts.generate_replies', {'post_id': post_id})
+    return {'replies': replies, 'model': config().gemini_content_model}
 
 
 @app.get('/api/voices')
@@ -918,9 +1002,127 @@ async def update_profile(value: ProfileInput, user=Depends(current_user)):
     return {'saved': True, 'name': name, 'email': email, 'role': user['role']}
 
 class NewUser(BaseModel):
+    name: str = Field(max_length=80, pattern=r'\S')
+    mobile: str = Field(max_length=30, pattern=r'^\+?[0-9][0-9 ()-]{5,28}[0-9]$')
     email: str = Field(min_length=3, max_length=254)
     password: str = Field(min_length=14, max_length=72)
-    role: Literal['admin', 'viewer'] = 'viewer'
+    role: Literal['admin', 'member', 'viewer']
+
+
+@app.get('/api/team')
+async def team(user=Depends(current_user)):
+    fields = {'name': 1, 'email': 1, 'role': 1, 'mobile': 1, 'created_at': 1}
+    rows = await db().users.find({}, fields).sort('name', 1).to_list(None)
+    counts = await db().tickets.aggregate([
+        {'$match': {'status': {'$ne': 'resolved'}, 'assignee_id': {'$ne': None}}},
+        {'$group': {'_id': '$assignee_id', 'count': {'$sum': 1}}},
+    ]).to_list(None)
+    totals = {row['_id']: row['count'] for row in counts}
+    return serialize([{
+        'id': str(row['_id']), 'name': row.get('name') or row['email'].split('@')[0],
+        'role': row['role'], 'open_tickets': totals.get(str(row['_id']), 0),
+        **({'email': row['email'], 'mobile': row.get('mobile'), 'created_at': row.get('created_at')}
+           if user['role'] == 'admin' else {}),
+    } for row in rows])
+
+
+class TicketInput(BaseModel):
+    title: str = Field(max_length=150, pattern=r'\S')
+    assignee_id: str | None = None
+    priority: Literal['low', 'medium', 'high', 'urgent'] = 'medium'
+    due: date | None = None
+    comment: str = Field(default='', max_length=2000)
+
+
+@app.get('/api/tickets')
+async def list_tickets(user=Depends(current_user)):
+    return serialize(await db().tickets.find({}, {'_id': 0, 'comments': 0}).sort('created_at', -1).to_list(None))
+
+
+def ticket_filter(post_id):
+    if not ObjectId.is_valid(post_id):
+        raise HTTPException(422, 'Invalid ticket reference')
+    return {'_id': ObjectId(post_id)}
+
+
+@app.get('/api/tickets/{post_id}')
+async def ticket_details(post_id: str, user=Depends(current_user)):
+    query = ticket_filter(post_id)
+    ticket = await db().tickets.find_one(query, {'_id': 0})
+    if not ticket:
+        raise HTTPException(404, 'Ticket not found')
+    source = await db().posts.find_one({**query, **POST_SCOPE}, {'_id': 0, 'author': 1, 'content': 1, 'url': 1})
+    return serialize({**ticket, 'source': source})
+
+
+@app.delete('/api/tickets/{post_id}', status_code=204)
+async def delete_ticket(post_id: str, user=Depends(admin)):
+    if not (await db().tickets.delete_one(ticket_filter(post_id))).deleted_count:
+        raise HTTPException(404, 'Ticket not found')
+    await audit(db(), user, 'ticket.delete', {'post_id': post_id})
+    return Response(status_code=204)
+
+
+class TicketUpdate(BaseModel):
+    status: Literal['open', 'in_progress', 'resolved']
+    priority: Literal['low', 'medium', 'high', 'urgent']
+    assignee_id: str | None = None
+    due: date | None = None
+    comment: str = Field(default='', max_length=2000)
+
+
+async def ticket_assignee(database, assignee_id):
+    if not assignee_id:
+        return None
+    if not ObjectId.is_valid(assignee_id):
+        raise HTTPException(422, 'Invalid assignee')
+    person = await database.users.find_one({'_id': ObjectId(assignee_id), 'role': {'$in': ['admin', 'member']}})
+    if not person:
+        raise HTTPException(422, 'Choose an active team member')
+    return person.get('name') or person['email'].split('@')[0]
+
+
+@app.put('/api/tickets/{post_id}')
+async def update_ticket(post_id: str, value: TicketUpdate, user=Depends(current_user)):
+    if user['role'] not in ('admin', 'member'):
+        raise HTTPException(403, 'Only admins and members can update tickets')
+    query = ticket_filter(post_id)
+    changes = value.model_dump(mode='json', exclude={'comment'})
+    changes.update(assignee=await ticket_assignee(db(), value.assignee_id), updated_at=now())
+    update = {'$set': changes}
+    if value.comment.strip():
+        update['$push'] = {'comments': {'text': value.comment.strip(), 'at': changes['updated_at'],
+                                        'author': user.get('name') or user.get('email', '').split('@')[0]}}
+    if not (await db().tickets.update_one(query, update)).matched_count:
+        raise HTTPException(404, 'Ticket not found')
+    await audit(db(), user, 'ticket.update', {'post_id': post_id, 'status': value.status})
+    return await ticket_details(post_id, user)
+
+
+@app.post('/api/posts/{post_id}/tickets', status_code=201)
+async def raise_ticket(post_id: str, value: TicketInput, user=Depends(current_user)):
+    if user['role'] not in ('admin', 'member'):
+        raise HTTPException(403, 'Only admins and members can raise tickets')
+    if not ObjectId.is_valid(post_id):
+        raise HTTPException(422, 'Invalid post id')
+    database = db()
+    post = await database.posts.find_one({'_id': ObjectId(post_id), **POST_SCOPE, 'demo': config().seed_mock_data})
+    if not post:
+        raise HTTPException(404, 'Post not found')
+    assignee = await ticket_assignee(database, value.assignee_id)
+    ticket = {
+        **value.model_dump(mode='json'), 'title': value.title.strip(), 'comment': value.comment.strip(),
+        'id': f"GD-{post['platform'].upper()}-{post_id[-8:]}", 'post_id': post_id,
+        'platform': post['platform'], 'assignee': assignee, 'status': 'open',
+        'raised_by': user.get('name') or user.get('email', '').split('@')[0],
+        'created_at': now(), 'updated_at': now(),
+    }
+    try:
+        await database.tickets.insert_one({'_id': post['_id'], **ticket})
+    except DuplicateKeyError:
+        raise HTTPException(409, 'A ticket already exists for this post') from None
+    await audit(database, user, 'ticket.create', {'post_id': post_id, 'ticket_id': ticket['id']})
+    return serialize(ticket)
 
 @app.post('/api/users', status_code=201)
 async def add_user(value: NewUser, user=Depends(admin)):
@@ -928,16 +1130,130 @@ async def add_user(value: NewUser, user=Depends(admin)):
         raise HTTPException(422, 'Valid email and password at most 72 bytes required')
     hashed = await asyncio.to_thread(bcrypt.hashpw, value.password.encode(), bcrypt.gensalt())
     try:
-        await db().users.insert_one(dict(email=value.email.lower(), hashed_password=hashed.decode(), role=value.role))
+        await db().users.insert_one(dict(name=value.name.strip(), mobile=value.mobile.strip(), created_at=now(),
+                                         email=value.email.strip().lower(), hashed_password=hashed.decode(), role=value.role))
     except DuplicateKeyError:
         raise HTTPException(409, 'User already exists')
     await audit(db(), user, 'user.create', {'email': value.email, 'role': value.role})
     return {'created': True}
 
+@app.get('/api/explore')
+async def explore(q: str = Query('', max_length=200), author: str = Query('', max_length=100),
+                  platform: Platform | None = None, sentiment: Label | None = None,
+                  hours: Literal['24', '168', '720', 'all'] = '168',
+                  project: str | None = None, minimum: int = Query(0, ge=0),
+                  metric: Literal['likes', 'engagement'] = 'likes',
+                  sort: Literal['latest', 'likes', 'engagement'] = 'latest',
+                  noise: Literal['exclude', 'include', 'only'] = 'include',
+                  page: int = Query(1, ge=1, le=10000), user=Depends(current_user)):
+    query = {**POST_SCOPE, 'demo': config().seed_mock_data,
+             'platform': platform if platform else {'$in': analytics_platforms()}}
+    if hours != 'all':
+        query['published_at'] = {'$gte': now() - timedelta(hours=int(hours))}
+    if q.strip():
+        query['content'] = {'$regex': re.escape(q.strip()), '$options': 'i'}
+    if sentiment:
+        query['sentiment.label'] = sentiment
+    if minimum:
+        query['engagement.likes' if metric == 'likes' else 'engagement_score'] = {'$gte': minimum}
+    if noise != 'include':
+        query['classification_feedback.relevance'] = 'noise' if noise == 'only' else {'$ne': 'noise'}
+    if project is None:
+        project = (await settings(db())).get('active_project', DEFAULT_MONITORING_PROJECT)
+    if project != 'all' and project not in MONITORING_PROJECTS:
+        raise HTTPException(422, 'Unknown project')
+    clauses = [query]
+    if project_clause := project_content_clause(project):
+        clauses.append(project_clause)
+    if author.strip().lstrip('@'):
+        match = {'$regex': re.escape(author.strip().lstrip('@')), '$options': 'i'}
+        clauses.append({'$or': [{'author': match}, {'author_handle': match}]})
+    query = {'$and': clauses}
+    sort_field = {'latest': 'published_at', 'likes': 'engagement.likes', 'engagement': 'engagement_score'}[sort]
+    cursor = db().posts.find(query, {'ai_summary': 0}).sort([(sort_field, -1), ('_id', -1)])
+    return serialize({'items': await cursor.skip((page - 1) * 20).limit(20).to_list(20),
+                      'total': await db().posts.count_documents(query)})
+
+
+@app.get('/api/activity')
+async def workspace_activity(user=Depends(admin)):
+    rows = await db().audit_logs.find({'action': {'$in': [
+        'posts.correct_classification', 'ticket.create', 'ticket.update', 'ticket.delete',
+        'export.csv', 'export.pdf', 'knowledge.add',
+    ]}}).sort('timestamp', -1).limit(100).to_list(100)
+    ids = [ObjectId(row['user_id']) for row in rows if ObjectId.is_valid(row.get('user_id', ''))]
+    users = await db().users.find({'_id': {'$in': ids}}, {'name': 1, 'email': 1}).to_list(None)
+    names = {str(person['_id']): person.get('name') or person.get('email', '').split('@')[0] for person in users}
+    post_ids = [ObjectId(row['meta']['post_id']) for row in rows
+                if ObjectId.is_valid((row.get('meta') or {}).get('post_id', ''))]
+    posts = await db().posts.find({'_id': {'$in': post_ids}}, {'platform': 1, 'content': 1, 'url': 1}).to_list(None)
+    sources = {str(post['_id']): {'platform': post.get('platform'), 'text': (post.get('content') or '')[:160],
+                                 'url': post.get('url')} for post in posts}
+    return serialize([{
+        '_id': row['_id'], 'timestamp': row['timestamp'], 'action': row['action'], 'meta': row.get('meta') or {},
+        'actor': row.get('actor') or names.get(row.get('user_id')),
+        'source': sources.get((row.get('meta') or {}).get('post_id')),
+    } for row in rows])
+
+
+@app.get('/api/knowledge')
+async def knowledge_list(q: str = Query('', max_length=150), user=Depends(current_user)):
+    query = {}
+    if q.strip():
+        match = {'$regex': re.escape(q.strip()), '$options': 'i'}
+        query['$or'] = [{'title': match}, {'text': match}]
+    return serialize(await db().knowledge.find(query).sort('created_at', -1).limit(50).to_list(50))
+
+
+@app.post('/api/knowledge', status_code=201)
+async def knowledge_add(title: str = Form(max_length=150), kind: Literal['text', 'link', 'pdf'] = Form(),
+                        text: str = Form('', max_length=30000), file: UploadFile | None = File(None),
+                        user=Depends(admin)):
+    title, text = title.strip(), text.strip()
+    if not title:
+        raise HTTPException(422, 'A title is required')
+    if kind == 'pdf':
+        if not file:
+            raise HTTPException(422, 'Choose a PDF')
+        raw = await file.read(2_000_001)
+        if len(raw) > 2_000_000 or not raw.startswith(b'%PDF-'):
+            raise HTTPException(422, 'Choose a PDF up to 2 MB')
+        def extract():
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(raw))
+            return '\n'.join((page.extract_text() or '')[:3000] for page in reader.pages[:10])[:30000].strip()
+        try:
+            text = await asyncio.to_thread(extract)
+        except Exception:
+            raise HTTPException(422, 'Could not read this PDF') from None
+    if not text or (kind == 'link' and not re.fullmatch(r'https?://[^\s]+', text, re.I)):
+        raise HTTPException(422, 'Add text, a valid HTTP(S) link, or a PDF with selectable text')
+    await db().knowledge.insert_one({'title': title, 'kind': kind, 'text': text, 'created_at': now()})
+    await audit(db(), user, 'knowledge.add', {'title': title, 'kind': kind})
+    return {'saved': True}
+
+
+@app.get('/api/reports')
+async def report_history(user=Depends(current_user)):
+    return serialize(await db().reports.find({}, {'content': 0}).sort('created_at', -1).limit(30).to_list(30))
+
+
+@app.get('/api/reports/{report_id}')
+async def saved_report(report_id: str, user=Depends(current_user)):
+    if not ObjectId.is_valid(report_id):
+        raise HTTPException(404, 'Report not found')
+    report = await db().reports.find_one({'_id': ObjectId(report_id)})
+    if not report:
+        raise HTTPException(404, 'Report not found')
+    return Response(report['content'], media_type=report['mime'],
+                    headers={'Content-Disposition': f'attachment; filename="{report["filename"]}"'})
+
+
+@app.post('/api/reports')
 @app.get('/api/export')
 async def export(period: Literal['daily', 'weekly', 'monthly'] = 'daily', format: Literal['csv', 'pdf'] = 'csv',
                  sentiment: Literal['all', 'positive', 'negative', 'neutral', 'mixed'] = 'all',
-                 user=Depends(current_user)):
+                 request: Request = None, user=Depends(current_user)):
     count = {'daily': 1, 'weekly': 7, 'monthly': 30}[period]
     end_day = today()
     start = (date.fromisoformat(end_day) - timedelta(days=count - 1)).isoformat()
@@ -986,4 +1302,13 @@ async def export(period: Literal['daily', 'weekly', 'monthly'] = 'daily', format
         )
         content = stream.getvalue(); mime = 'application/pdf'
     await audit(db(), user, 'export.' + format, {'period': period, 'sentiment': sentiment})
-    return Response(content, media_type=mime, headers={'Content-Disposition': f'attachment; filename="garudadrishti-{period}-{sentiment}-{today()}.{format}"'})
+    filename = f'garudadrishti-{period}-{sentiment}-{end_day}.{format}'
+    if request is not None and request.method == 'POST':
+        if len(content) > 12_000_000:
+            raise HTTPException(413, 'Choose a shorter period to save this report')
+        totals = {label: sum(row.get(f'{label}_count', 0) for row in rows if row['platform'] == 'overall')
+                  for label in ('positive', 'negative', 'neutral', 'mixed')}
+        await db().reports.insert_one({'period': period, 'format': format, 'sentiment': sentiment,
+                                      'created_at': now(), 'filename': filename, 'mime': mime,
+                                      'totals': totals, 'content': content})
+    return Response(content, media_type=mime, headers={'Content-Disposition': f'attachment; filename="{filename}"'})

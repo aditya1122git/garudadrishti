@@ -107,7 +107,7 @@ class User(Document):
     name: str = ''
     email: str
     hashed_password: str
-    role: Literal['admin', 'viewer']
+    role: Literal['admin', 'member', 'viewer']
     class Settings:
         name = 'users'
         indexes = [IndexModel([('email', 1)], unique=True)]

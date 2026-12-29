@@ -126,7 +126,7 @@ async def test_legacy_negative_is_reverified_and_gemini_label_replaces_it(monkey
     assert stored['sentiment']['label'] == 'positive'
     assert stored['sentiment']['model_used'] == 'gemini/test'
     assert stored['sentiment']['hf_label'] == 'negative'
-    assert stored['sentiment_schema_version'] == 7
+    assert stored['sentiment_schema_version'] == 10
     assert 'telegram_notification' not in stored
 
 

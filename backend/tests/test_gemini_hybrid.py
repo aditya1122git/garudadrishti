@@ -11,8 +11,23 @@ from app.models import now
 from app.sentiment import Classifier, Result, apply_target_context, detect_targets
 
 
+def test_direct_mockery_of_tracked_target_overrides_hf_neutral_without_gemini():
+    result = apply_target_context(
+        'अब भरो बिजली बिल बिहार वालों सुन लो क्या बोले सम्राट चौधरी जी 🤣🤣',
+        Result(sentiment='neutral', confidence=.44, reason='HF neutral'),
+    )
+    assert result.sentiment == 'negative'
+    assert result.confidence == .88
+    assert result.targets == ['samrat_choudhary']
+    attack = apply_target_context(
+        'भ्रष्ट सरकार और अनपढ़ मुख्यमंत्री सम्राट चौधरी पर सवाल',
+        Result(sentiment='neutral', confidence=.48, reason='HF neutral'),
+    )
+    assert attack.sentiment == 'negative'
+
+
 @pytest.mark.asyncio
-async def test_exact_threshold_routes_only_below_80(monkeypatch):
+async def test_hf_neutral_never_routes_to_gemini_even_below_threshold(monkeypatch):
     settings = SimpleNamespace(
         hf_confidence_threshold=.80, hf_model='hf', hf_revision='rev',
         gemini_model='gemini-test', gemini_api_key='test', gemini_concurrency=2,
@@ -25,16 +40,12 @@ async def test_exact_threshold_routes_only_below_80(monkeypatch):
         last_error = None
 
         async def classify(self, texts):
-            assert texts == ['low']
-            return [Result(sentiment='negative', confidence=.88, reason='Target criticism')]
+            raise AssertionError('HF-neutral posts must not consume Gemini quota')
 
     engine._gemini = Fallback()
     results = await engine.classify(['boundary', 'low', 'high'])
-    assert [r.model_used for r in results] == [
-        'hf@rev', 'gemini/gemini-test', 'hf@rev',
-    ]
-    assert results[1].hf_confidence == .799
-    assert results[1].sentiment == 'negative'
+    assert [r.model_used for r in results] == ['hf@rev', 'hf@rev', 'hf@rev']
+    assert results[1].sentiment == 'neutral'
 
 
 @pytest.mark.asyncio
@@ -116,7 +127,7 @@ def test_devanagari_target_detection():
 
 
 @pytest.mark.asyncio
-async def test_unavailable_fallback_keeps_high_results_and_flags_low(monkeypatch):
+async def test_unavailable_fallback_does_not_hold_neutral_results(monkeypatch):
     settings = SimpleNamespace(
         hf_confidence_threshold=.80, hf_model='hf', hf_revision='rev',
         gemini_model='gemini-test', gemini_api_key='', gemini_concurrency=2,
@@ -125,8 +136,8 @@ async def test_unavailable_fallback_keeps_high_results_and_flags_low(monkeypatch
     monkeypatch.setattr(engine, '_run', lambda texts: [
         Result(sentiment='neutral', confidence=c, reason='HF') for c in [.79, .9]])
     results = await engine.classify(['low', 'high'])
-    assert results[0].pending and not results[1].pending
-    assert engine.status == 'partial'
+    assert not results[0].pending and not results[1].pending
+    assert engine.status == 'live'
 
 
 @pytest.mark.asyncio
@@ -252,8 +263,9 @@ async def test_youtube_classifies_title_and_description_never_comments():
 
 
 @pytest.mark.asyncio
-async def test_youtube_search_exhausts_all_result_pages():
+async def test_youtube_search_uses_one_quota_safe_page_and_rotates_query_groups():
     search_tokens = []
+    secret = {'api_key': 'test'}
 
     def handler(req):
         if req.url.path.endswith('/search'):
@@ -274,11 +286,12 @@ async def test_youtube_search_exhausts_all_result_pages():
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         rows = await youtube_posts(
-            client, {'api_key': 'test'}, ['Samrat Choudhary'], now() - timedelta(days=1),
+            client, secret, ['Samrat Choudhary'], now() - timedelta(days=1),
         )
 
-    assert search_tokens == [None, 'page-2']
-    assert {row['external_id'] for row in rows} == {'first', 'second'}
+    assert search_tokens == [None]
+    assert [row['external_id'] for row in rows] == ['first']
+    assert secret['youtube_query_cursor'] == 0
 
 
 @pytest.mark.asyncio

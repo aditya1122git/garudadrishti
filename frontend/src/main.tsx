@@ -15,7 +15,7 @@ import {
   Bar,
   LabelList,
 } from "recharts";
-import { Eye, EyeSlash, LayoutDashboard, Radio, Settings, Download, Search, ArrowUpRight, TriangleAlert, ChevronRight, LogOut, CalendarDays, Activity, Check, Close, Bell, Menu, Star, PlatformIcon } from "./icons";
+import { Eye, EyeSlash, LayoutDashboard, Radio, Settings, Download, Search, ArrowUpRight, TriangleAlert, ChevronRight, LogOut, CalendarDays, Activity, Check, Close, Bell, Menu, Star, Ticket, Bolt, Copy, Flag, PlatformIcon } from "./icons";
 // @ts-ignore: CSS is handled by the bundler and has no TypeScript declarations.
 import "bootstrap/dist/css/bootstrap.min.css";
 // @ts-ignore: CSS is handled by the bundler and has no TypeScript declarations.
@@ -40,6 +40,12 @@ type Rollup = {
   negativity_index: number;
 };
 type Post = {
+  classification_feedback?: {
+    original_label?: string | null;
+    severity?: "low" | "medium" | "high" | null;
+    relevance: "relevant" | "noise";
+    reason: string;
+  };
   _id: string;
   external_id: string;
   platform: string;
@@ -238,7 +244,7 @@ async function api(path: string, options: RequestInit = {}) {
   const response = await fetch("/api" + path, {
     ...options,
     headers: {
-      ...(options.body instanceof URLSearchParams
+      ...(options.body instanceof URLSearchParams || options.body instanceof FormData
         ? {}
         : { "Content-Type": "application/json" }),
       Authorization: "Bearer " + bearer,
@@ -449,6 +455,8 @@ function Workspace({
     [detail, setDetail] = useState<Alert | null>(null),
     [mobile, setMobile] = useState(false),
     [collapsed, setCollapsed] = useState(false),
+    [feedExpanded, setFeedExpanded] = useState(false),
+    [feedTopic, setFeedTopic] = useState(""),
     [selectedDay, setSelectedDay] = useState(""),
     [loadingTasks, setLoadingTasks] = useState(0),
     [loadingMessage, setLoadingMessage] = useState("Loading…");
@@ -508,10 +516,12 @@ function Workspace({
     selectedSource = data?.sources.find((s) => s.platform === platform),
     disconnected = selectedSource?.status === "disconnected";
   const navigate = (v: string) => {
+    if (v !== "overview" && v !== "feed") setFeedTopic("");
     if (v === "alerts") {
       setSelectedDay("");
       setPlatform("");
     }
+    if (v !== "overview") setFeedExpanded(false);
     setView(v);
     setMobile(false);
   };
@@ -527,6 +537,7 @@ function Workspace({
       setData((current) => current ? { ...current, active_project: projectId } : current);
       setPlatform("");
       setSelectedDay("");
+      setFeedExpanded(false);
       setRevision((value) => value + 1);
       setMobile(false);
     } catch (reason) {
@@ -546,15 +557,17 @@ function Workspace({
     ["activity-log", "Activity Log", Activity],
     ["radar", "Radar", Eye],
     ["knowledge", "Knowledge", LayoutDashboard],
+    ["explorer", "Explorer", Search],
     ["settings", "Settings", Settings],
   ] as const;
   const referenceSections: Record<string, { title: string; description: string }> = {
     compare: { title: "Compare", description: "Compare projects, sources and sentiment periods." },
     team: { title: "Team", description: "Manage workspace members and review access." },
     reports: { title: "Reports", description: "Create and download saved intelligence reports." },
-    "activity-log": { title: "Activity Log", description: "Review scraping, classification and alert activity." },
-    radar: { title: "Radar", description: "Track emerging signals and unusual conversation changes." },
-    knowledge: { title: "Knowledge", description: "Keep monitored entities, terms and source context together." },
+    "activity-log": { title: "Activity Log", description: "Review manual corrections and workspace changes." },
+    radar: { title: "Radar", description: "Monitor recent conversations by platform, sentiment and engagement." },
+    knowledge: { title: "Knowledge", description: "Search workspace reference material." },
+    explorer: { title: "Explorer", description: "Search stored posts across platforms." },
   };
   return (
     <GlobalLoadingContext.Provider value={beginLoading}>
@@ -608,9 +621,6 @@ function Workspace({
             >
               <Icon size={19} />
               <span>{label}</span>
-              {key === "alerts" && !!data?.alerts.length && (
-                <b>{data.alerts.length}</b>
-              )}
             </button>
           ))}
         </nav>
@@ -651,7 +661,7 @@ function Workspace({
                   : view === "feed"
                     ? "Conversation feed"
                     : view === "alerts"
-                      ? "Alert centre"
+                      ? "Tickets"
                       : view === "profile"
                         ? session.role === "admin" ? "Administrator profile" : "User profile"
                         : referenceSections[view]?.title || "Workspace settings"}
@@ -666,7 +676,7 @@ function Workspace({
                   : view === "feed"
                     ? "Explore the posts behind the numbers."
                     : view === "alerts"
-                      ? "Daily negative posts and the rolling seven-day trend."
+                      ? "Track, assign and resolve issues raised from monitored conversations."
                       : view === "profile"
                         ? "Update your account details and password."
                         : referenceSections[view]?.description || "Manage the terms and sources you monitor."}
@@ -715,14 +725,20 @@ function Workspace({
                     onSaved={() => setRevision((x) => x + 1)}
                   />
                 ) : view === "alerts" ? (
-                  <AlertCentre
-                    day={displayedDay}
-                    today={data.date}
-                    trend={data.trend}
-                    onDayChange={(day) => setSelectedDay(day === data.date ? "" : day)}
-                  />
+                  <TicketsPage canDelete={session.role === "admin"} canEdit={session.role !== "viewer"} />
+                ) : view === "team" ? (
+                  <TeamPage canManage={session.role === "admin"} />
                 ) : view === "voices" ? (
                   <VoicesPage revision={revision} />
+                ) : view === "reports" ? (
+                  <ReportsPage />
+                ) : view === "activity-log" ? (
+                  <ActivityLogPage admin={session.role === "admin"} />
+                ) : view === "radar" || view === "explorer" ? (
+                  <PostSearchPage key={view + data.active_project} radar={view === "radar"}
+                    projects={data.monitoring_projects || []} project={data.active_project || "all"} />
+                ) : view === "knowledge" ? (
+                  <KnowledgePage admin={session.role === "admin"} />
                 ) : referenceSections[view] ? (
                   <ReferenceSection title={referenceSections[view].title} description={referenceSections[view].description} />
                 ) : (
@@ -1136,21 +1152,28 @@ function Workspace({
                         {view === "overview" && (
                           <LiveFeedSummary summary={summary} />
                         )}
-                        {(view === "overview" || view === "feed") && <div className={view === "overview" ? "conversation-monitor-grid" : undefined}>
+                        {(view === "overview" || view === "feed") && <div className={view === "overview" && !feedExpanded ? "conversation-monitor-grid" : undefined}>
                           <Feed
+                            topic={feedTopic}
+                            onClearTopic={() => setFeedTopic("")}
+                            canCorrect={session.role === "admin"}
+                            canRaiseTicket={session.role === "admin" || session.role === "member"}
+                            onCorrected={() => setRevision((value) => value + 1)}
                             platform={platform}
                             revision={revision}
                             defaultDay={data.date}
                             day={displayedDay}
                             onDayChange={(day) => setSelectedDay(day === data.date ? "" : day)}
-                            compact={view === "overview"}
-                            onExpand={() => setView("feed")}
+                            compact={view === "overview" && !feedExpanded}
+                            onExpand={() => setFeedExpanded((expanded) => !expanded)}
                             highlightKeywords={(data.monitoring_projects || []).find(
                               (project) => project.id === data.active_project,
                             )?.keywords || []}
                           />
-                          {view === "overview" && (
+                          {view === "overview" && !feedExpanded && (
                             <ConversationInsights
+                              activeTopic={feedTopic}
+                              onTopicClick={(topic) => setFeedTopic((current) => current === topic ? "" : topic)}
                               topics={data.top_topics || []}
                               voices={data.top_x_voices || []}
                               project={(data.monitoring_projects || []).find((item) => item.id === data.active_project) || null}
@@ -1280,11 +1303,15 @@ function LiveFeedSummary({ summary }: { summary: Rollup | null | undefined }) {
 }
 
 function ConversationInsights({
+  activeTopic,
+  onTopicClick,
   topics,
   voices,
   project,
   sources,
 }: {
+  activeTopic: string;
+  onTopicClick: (topic: string) => void;
   topics: NonNullable<Overview["top_topics"]>;
   voices: NonNullable<Overview["top_x_voices"]>;
   project: { id: string; label: string; keywords: string[] } | null;
@@ -1310,15 +1337,16 @@ function ConversationInsights({
               { label: "negative", value: topic.negative_count },
             ];
             return (
-              <div className="topic-item" key={topic.topic}>
-                <div><strong>{topic.topic}</strong><b>{num(topic.count)}</b></div>
-                <div className="topic-sentiment-bar" aria-label={`${topic.topic}: ${topic.count} mentions`}>
+              <button type="button" className="topic-item" key={topic.topic}
+                aria-pressed={activeTopic === topic.topic} onClick={() => onTopicClick(topic.topic)}>
+                <span className="topic-heading"><strong>{topic.topic}</strong><b>{num(topic.count)}</b></span>
+                <span className="topic-sentiment-bar" aria-label={`${topic.topic}: ${topic.count} mentions`}>
                   {segments.map(({ label, value }) => {
                     return value > 0 ? <i key={label} className={label}
                       style={{ width: `${classified ? value / classified * 100 : 0}%` }} /> : null;
                   })}
-                </div>
-              </div>
+                </span>
+              </button>
             );
           }) : <div className="insight-empty">No topic signals for this date.</div>}
         </div>
@@ -1692,6 +1720,479 @@ function AlertCentre({
   );
 }
 
+type WorkspaceTicket = {
+  id: string;
+  post_id?: string;
+  comment?: string;
+  title: string;
+  platform?: string;
+  status: "open" | "in_progress" | "resolved";
+  priority: "low" | "medium" | "high" | "urgent";
+  assignee?: string;
+  assignee_id?: string | null;
+  raised_by?: string;
+  source?: { author?: string; content?: string; url?: string };
+  comments?: { text: string; author: string; at: string }[];
+  due?: string;
+  created_at: string;
+  updated_at?: string;
+};
+
+function readWorkspaceTickets(): WorkspaceTicket[] {
+  try {
+    const stored = JSON.parse(window.localStorage.getItem("garudadrishti_tickets") || "[]");
+    return Array.isArray(stored) ? stored : [];
+  } catch {
+    return [];
+  }
+}
+
+type TeamPerson = {
+  id: string;
+  name: string;
+  email?: string;
+  mobile?: string;
+  role: "admin" | "member" | "viewer";
+  open_tickets: number;
+  created_at?: string;
+};
+
+function TeamPage({ canManage }: { canManage: boolean }) {
+  const [people, setPeople] = useState<TeamPerson[]>([]);
+  const [adding, setAdding] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const refresh = React.useCallback(async () => {
+    setError("");
+    setLoading(true);
+    try {
+      setPeople(await json("/team"));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+  useEffect(() => { void refresh(); }, [refresh]);
+  return (
+    <section className="panel team-panel">
+      <div className="panel-title">
+        <h2>Workspace members</h2>
+        <div className="correction-options">
+          <button type="button" onClick={refresh} disabled={loading}>Refresh</button>
+          {canManage && <button type="button" className="btn btn-primary primary" onClick={() => setAdding(true)}>Add person</button>}
+        </div>
+      </div>
+      {error && <p className="error" role="alert">{error}</p>}
+      {loading ? <p className="empty">Loading team…</p> : <div className="team-table-wrap">
+        <table className="team-table">
+          <thead><tr><th>Person</th><th>Role</th><th>Open tickets</th><th>Added</th></tr></thead>
+          <tbody>{people.map((person) => <tr key={person.id}>
+            <td><strong>{person.name}</strong>
+              {(person.email || person.mobile) && <small>{[person.email, person.mobile].filter(Boolean).join(" · ")}</small>}
+            </td>
+            <td>{person.role === "admin" ? "Admin" : person.role === "member" ? "Member" : "Viewer"}</td>
+            <td>{person.open_tickets}</td>
+            <td>{person.created_at ? dateLabel(person.created_at.slice(0, 10)) : "—"}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>}
+      {adding && <AddTeamPersonModal close={() => setAdding(false)} onSaved={refresh} />}
+    </section>
+  );
+}
+
+function AddTeamPersonModal({ close, onSaved }: { close: () => void; onSaved: () => void }) {
+  const [role, setRole] = useState<"member" | "viewer">("member");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  return <Modal title="Add a person" close={close}>
+    <form className="workspace-modal-form" onSubmit={async (event) => {
+      event.preventDefault();
+      const fields = new FormData(event.currentTarget);
+      setBusy(true);
+      setError("");
+      try {
+        await json("/users", { method: "POST", body: JSON.stringify({ ...Object.fromEntries(fields), role }) });
+        onSaved();
+        close();
+      } catch (e) {
+        setError((e as Error).message);
+      } finally {
+        setBusy(false);
+      }
+    }}>
+      <label><span>Username <RequiredMark /></span><input className="form-control" name="name" required maxLength={80} /></label>
+      <label><span>Email <RequiredMark /></span><input className="form-control" name="email" type="email" required maxLength={254} /></label>
+      <label><span>Mobile No. <RequiredMark /></span><input className="form-control" name="mobile" type="tel" required maxLength={30} /></label>
+      <label><span>Initial password <RequiredMark /></span><input className="form-control" name="password" type="password" autoComplete="new-password" required minLength={14} maxLength={72} /></label>
+      <fieldset><legend>Workspace role <RequiredMark /></legend><div className="correction-options">
+        {(["member", "viewer"] as const).map((choice) => <button key={choice} type="button"
+          aria-pressed={role === choice} className={role === choice ? "btn btn-primary primary" : "btn btn-outline-secondary"}
+          onClick={() => setRole(choice)}>{choice}</button>)}
+      </div></fieldset>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="correction-footer">
+        <button type="button" onClick={close}>Cancel</button>
+        <button type="submit" disabled={busy} className="btn btn-primary primary">{busy ? "Adding…" : "Add person"}</button>
+      </div>
+    </form>
+  </Modal>;
+}
+
+function RaiseTicketModal({ post, close, onCreated }: { post: Post; close: () => void; onCreated: () => void }) {
+  const [team, setTeam] = useState<TeamPerson[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [priority, setPriority] = useState<WorkspaceTicket["priority"]>("medium");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [rosterError, setRosterError] = useState("");
+  useEffect(() => {
+    let active = true;
+    json("/team").then((people: TeamPerson[]) => {
+      if (active) setTeam(people.filter(({ role }) => role === "member" || role === "admin"));
+    }).catch((e: Error) => {
+      if (active) setRosterError(e.message);
+    }).finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, []);
+  return <Modal title="Raise a ticket" close={close}>
+    <form className="workspace-modal-form" onSubmit={async (event) => {
+      event.preventDefault();
+      const fields = new FormData(event.currentTarget);
+      setBusy(true);
+      setError("");
+      try {
+        await json(`/posts/${post._id}/tickets`, {
+          method: "POST",
+          body: JSON.stringify({ ...Object.fromEntries(fields), priority,
+            assignee_id: fields.get("assignee_id") || null, due: fields.get("due") || null }),
+        });
+        onCreated();
+        close();
+      } catch (e) {
+        setError((e as Error).message);
+      } finally {
+        setBusy(false);
+      }
+    }}>
+      <blockquote className="ticket-source-preview">{post.content.slice(0, 500)}{post.content.length > 500 ? "…" : ""}</blockquote>
+      <label>Title<input className="form-control" name="title" required maxLength={150}
+        defaultValue={post.content.trim().replace(/\s+/g, " ").slice(0, 150) || "Post review"} /></label>
+      <div className="ticket-form-pair">
+        <label>Assign to<select className="form-select" name="assignee_id" disabled={loading || !!rosterError}>
+          <option value="">{loading ? "Loading team…" : "Unassigned"}</option>
+          {team.map((person) => <option key={person.id} value={person.id}>{person.name}</option>)}
+        </select></label>
+        <label>Due<input className="form-control" name="due" type="date" /></label>
+      </div>
+      {rosterError && <p className="error" role="alert">Team roster unavailable. You can still create an unassigned ticket.</p>}
+      <fieldset><legend>Priority</legend><div className="correction-options">
+        {(["low", "medium", "high", "urgent"] as const).map((choice) => <button type="button" key={choice}
+          aria-pressed={choice === priority} className={choice === priority ? "btn btn-primary primary" : "btn btn-outline-secondary"}
+          onClick={() => setPriority(choice)}>{choice}</button>)}
+      </div></fieldset>
+      <label>First comment (optional)<textarea className="form-control" name="comment" rows={3}
+        maxLength={2000} placeholder="What needs to happen?" /></label>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="correction-footer">
+        <button type="button" onClick={close}>Cancel</button>
+        <button type="submit" disabled={busy || loading} className="btn btn-primary primary">{busy ? "Creating…" : "Create ticket"}</button>
+      </div>
+    </form>
+  </Modal>;
+}
+
+function RequiredMark() {
+  return <span className="required-mark" aria-hidden="true">*</span>;
+}
+
+function TicketsPage({ canDelete, canEdit }: { canDelete: boolean; canEdit: boolean }) {
+  const [tickets, setTickets] = useState<WorkspaceTicket[]>(readWorkspaceTickets);
+  const [loadError, setLoadError] = useState("");
+  const [opened, setOpened] = useState<WorkspaceTicket | null>(null);
+  const [deleting, setDeleting] = useState<WorkspaceTicket | null>(null);
+  const [deleteError, setDeleteError] = useState("");
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [showInsights, setShowInsights] = useState(true);
+  const [period, setPeriod] = useState(30);
+  const [status, setStatus] = useState("open");
+  const [priority, setPriority] = useState("");
+  const [query, setQuery] = useState("");
+  const now = Date.now();
+  const periodStart = now - period * 86400000;
+  const periodTickets = tickets.filter((ticket) => new Date(ticket.created_at).getTime() >= periodStart);
+  const open = tickets.filter((ticket) => ticket.status !== "resolved");
+  const resolved = periodTickets.filter((ticket) => ticket.status === "resolved");
+  const overdue = open.filter((ticket) => ticket.due && new Date(ticket.due).getTime() < now);
+  const older = open.filter((ticket) => new Date(ticket.created_at).getTime() < now - 7 * 86400000);
+  const unassigned = open.filter((ticket) => !ticket.assignee);
+  const visible = tickets.filter((ticket) => {
+    if (status === "open" && ticket.status === "resolved") return false;
+    if (status === "overdue" && !overdue.some((row) => row.id === ticket.id)) return false;
+    if (status === "older" && !older.some((row) => row.id === ticket.id)) return false;
+    if (status === "resolved" && ticket.status !== "resolved") return false;
+    if (priority && ticket.priority !== priority) return false;
+    const needle = query.trim().toLowerCase();
+    return !needle || `${ticket.id} ${ticket.title} ${ticket.assignee || ""}`.toLowerCase().includes(needle);
+  });
+  const refresh = React.useCallback(async () => {
+    setLoadError("");
+    try {
+      const shared: WorkspaceTicket[] = await json("/tickets");
+      const ids = new Set(shared.map((ticket) => ticket.id));
+      setTickets([...shared, ...readWorkspaceTickets().filter((ticket) => !ids.has(ticket.id))]);
+    } catch (e) {
+      setLoadError((e as Error).message);
+    }
+  }, []);
+  useEffect(() => { void refresh(); }, [refresh]);
+  if (opened) {
+    return <TicketDetail ticket={opened} canEdit={canEdit} onBack={() => {
+      setOpened(null);
+      void refresh();
+    }} />;
+  }
+
+  return (
+    <div className="tickets-workspace">
+      <div className="tickets-toolbar">
+        <button className="btn btn-secondary" onClick={() => setShowInsights((shown) => !shown)}>
+          {showInsights ? "Hide insights" : "Show insights"}
+        </button>
+        <button className="btn btn-secondary" onClick={refresh}>Refresh</button>
+      </div>
+
+      {loadError && <p className="error" role="alert">{loadError}</p>}
+      {showInsights && (
+        <section className="ticket-insights">
+          <div className="ticket-insights-heading">
+            <h2>Insights</h2>
+            <div className="ticket-period-tabs" aria-label="Ticket insight period">
+              {[7, 30, 90].map((days) => (
+                <button key={days} className={period === days ? "active" : ""} onClick={() => setPeriod(days)}>
+                  {days} days
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="ticket-findings">
+            <strong>KEY FINDINGS · LAST {period} DAYS</strong>
+            <div>
+              <p><i className="red" /><b>{older.length} of {open.length} open tickets</b> are older than 7 days.</p>
+              <p><i className="orange" /><b>{overdue.length} open tickets</b> are overdue.</p>
+              <p><i className="orange" /><b>{unassigned.length} open tickets</b> have no owner.</p>
+              <p><i className="green" /><b>{resolved.length} tickets</b> were resolved in this period.</p>
+            </div>
+          </div>
+          <div className="ticket-metric-grid">
+            <TicketMetric tone="violet" label="Open" value={open.length} note={`active tickets`} />
+            <TicketMetric tone="pink" label="Older than 7 days" value={older.length} note={`${open.length ? Math.round(older.length / open.length * 100) : 0}% of open`} />
+            <TicketMetric tone="orange" label="Unassigned" value={unassigned.length} note="need an owner" />
+            <TicketMetric tone="amber" label="Overdue" value={overdue.length} note="past due date" />
+            <TicketMetric tone="green" label="Resolved" value={resolved.length} note={`in ${period} days`} />
+            <TicketMetric tone="blue" label="Median first action" value="—" note="comment or status change" />
+          </div>
+          <div className="ticket-insight-panels">
+            <article>
+              <h3>Raised vs resolved, per day</h3>
+              <div className="ticket-empty-chart"><span />No ticket activity in this period.</div>
+            </article>
+            <article>
+              <h3>How old are open tickets?</h3>
+              {[
+                ["Under 1 day", open.filter((row) => new Date(row.created_at).getTime() >= now - 86400000).length],
+                ["1–3 days", open.filter((row) => { const age = now - new Date(row.created_at).getTime(); return age >= 86400000 && age < 3 * 86400000; }).length],
+                ["3–7 days", open.filter((row) => { const age = now - new Date(row.created_at).getTime(); return age >= 3 * 86400000 && age < 7 * 86400000; }).length],
+                ["Over 7 days", older.length],
+              ].map(([label, count]) => (
+                <div className="ticket-age-row" key={String(label)}><span>{label}</span><i><b style={{ width: open.length ? `${Number(count) / open.length * 100}%` : "0%" }} /></i><strong>{count}</strong></div>
+              ))}
+            </article>
+          </div>
+        </section>
+      )}
+
+      <section className="panel ticket-list-panel">
+        <div className="ticket-filter-row">
+          {[
+            ["open", `Open ${open.length}`],
+            ["overdue", `Overdue ${overdue.length}`],
+            ["older", `Older than 7 days ${older.length}`],
+            ["resolved", `Resolved ${tickets.filter((row) => row.status === "resolved").length}`],
+            ["all", `All ${tickets.length}`],
+          ].map(([key, label]) => <button key={key} className={status === key ? "active" : ""} onClick={() => setStatus(key)}>{label}</button>)}
+          <select className="form-select" value={priority} onChange={(event) => setPriority(event.target.value)} aria-label="Filter ticket priority">
+            <option value="">Any priority</option><option value="urgent">Urgent</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option>
+          </select>
+          <label className="search ticket-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search tickets" /></label>
+        </div>
+        <div className="ticket-table-scroll">
+        <div className="ticket-table-head"><span>ID</span><span>TICKET</span><span>STATUS</span><span>PRIORITY</span><span>ASSIGNEE</span><span>DUE</span><span>LAST UPDATED</span><span /></div>
+        {visible.length ? visible.map((ticket) => (
+          <article className="ticket-table-row" key={ticket.id} onClick={() => setOpened(ticket)}>
+            <strong>{ticket.id}</strong>
+            <div className="ticket-summary">
+              <button type="button" className="ticket-open" title={ticket.title} onClick={(event) => {
+                event.stopPropagation();
+                setOpened(ticket);
+              }}>{ticket.title}</button>
+              <small>{names[ticket.platform || ""] || ticket.platform || "Conversation"}</small>
+            </div>
+            <span className={`ticket-status ${ticket.status}`}>{ticket.status.replace("_", " ")}</span>
+            <b className={`ticket-priority ${ticket.priority}`}>{ticket.priority}</b><span>{ticket.assignee || "Unassigned"}</span>
+            <span>{ticket.due ? dateLabel(ticket.due) : "—"}</span><span>{dateLabel((ticket.updated_at || ticket.created_at).slice(0, 10))}</span>
+            <span>{canDelete && <button type="button" className="ticket-delete" onClick={(event) => {
+              event.stopPropagation();
+              setDeleteError("");
+              setDeleting(ticket);
+            }}>Delete</button>}</span>
+          </article>
+        )) : <div className="tickets-empty"><Bell size={28} /><strong>No tickets match these filters</strong><p>Tickets raised from monitored posts will appear here.</p></div>}
+        </div>
+        <div className="ticket-count">{visible.length} shown</div>
+      </section>
+      {deleting && <Modal title="Delete ticket?" close={() => { if (!deleteBusy) setDeleting(null); }}>
+        <p>Delete <strong>{deleting.id}</strong> and its ticket comments? This cannot be undone.</p>
+        {deleteError && <p className="error" role="alert">{deleteError}</p>}
+        <div className="correction-footer">
+          <button type="button" disabled={deleteBusy} onClick={() => setDeleting(null)}>Cancel</button>
+          <button type="button" className="btn btn-danger" disabled={deleteBusy} onClick={async () => {
+            setDeleteBusy(true);
+            setDeleteError("");
+            try {
+              if (deleting.post_id) await api(`/tickets/${deleting.post_id}`, { method: "DELETE" });
+              const remaining = readWorkspaceTickets().filter((ticket) => ticket.id !== deleting.id);
+              if (!deleting.post_id) window.localStorage.setItem("garudadrishti_tickets", JSON.stringify(remaining));
+              setTickets((current) => current.filter((ticket) => ticket.id !== deleting.id));
+              setDeleting(null);
+            } catch (e) {
+              setDeleteError((e as Error).message);
+            } finally {
+              setDeleteBusy(false);
+            }
+          }}>{deleteBusy ? "Deleting…" : "Delete ticket"}</button>
+        </div>
+      </Modal>}
+    </div>
+  );
+}
+
+function TicketDetail({ ticket, canEdit, onBack }: {
+  ticket: WorkspaceTicket; canEdit: boolean; onBack: () => void;
+}) {
+  const [detail, setDetail] = useState(ticket);
+  const [team, setTeam] = useState<TeamPerson[]>([]);
+  const [loading, setLoading] = useState(!!ticket.post_id);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [comment, setComment] = useState("");
+  useEffect(() => {
+    if (!ticket.post_id) return;
+    let active = true;
+    json(`/tickets/${ticket.post_id}`).then((value) => {
+      if (active) setDetail(value);
+    }).catch((e: Error) => { if (active) setError(e.message); })
+      .finally(() => { if (active) setLoading(false); });
+    if (canEdit) {
+      json("/team").then((people: TeamPerson[]) => {
+        if (active) setTeam(people.filter((person) => person.role !== "viewer"));
+      }).catch(() => undefined);
+    }
+    return () => { active = false; };
+  }, [ticket.post_id, canEdit]);
+
+  const editable = Boolean(canEdit && ticket.post_id && detail.source !== undefined && !loading);
+  const save = async (changes: Partial<WorkspaceTicket>, note = "") => {
+    if (!editable || busy) return;
+    const next = { ...detail, ...changes };
+    setBusy(true);
+    setError("");
+    try {
+      setDetail(await json(`/tickets/${ticket.post_id}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          status: next.status, priority: next.priority, assignee_id: next.assignee_id || null,
+          due: next.due || null, comment: note,
+        }),
+      }));
+      if (note) setComment("");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const platform = names[detail.platform || ""] || detail.platform || "Conversation";
+  return <div className="ticket-detail">
+    <div className="ticket-detail-toolbar">
+      <button type="button" onClick={onBack}>← All tickets</button>
+      <strong>{detail.id}</strong>
+      <span className={`ticket-status ${detail.status}`}>{detail.status.replace("_", " ")}</span>
+      {editable && detail.status !== "resolved" && <>
+        {detail.status === "open" && <button type="button" disabled={busy} onClick={() => save({ status: "in_progress" })}>Mark in progress</button>}
+        <button type="button" className="btn btn-success" disabled={busy} onClick={() => save({ status: "resolved" })}>Resolve</button>
+      </>}
+    </div>
+    {error && <p className="error" role="alert">{error}</p>}
+    <div className="ticket-detail-grid">
+      <div className="ticket-detail-stack">
+        <section className="panel ticket-detail-card">
+          <h2>{detail.title}</h2>
+          <p className="muted">{[detail.source?.author, platform].filter(Boolean).join(" · ")}</p>
+          {detail.source?.content && <p className="ticket-comment">{detail.source.content}</p>}
+          {detail.source?.url && /^https?:\/\//i.test(detail.source.url) && (
+            <a href={detail.source.url} target="_blank" rel="noreferrer">Open original <ArrowUpRight size={12} /></a>
+          )}
+        </section>
+        <section className="panel ticket-detail-card">
+          <h2>Activity</h2>
+          <p>{detail.raised_by ? `${detail.raised_by} raised this ticket` : "Ticket created"} · {dateLabel(detail.created_at.slice(0, 10))}</p>
+          {detail.comment && <p className="ticket-comment">{detail.comment}</p>}
+          {detail.comments?.map((entry, index) => <div key={`${entry.at}-${index}`} className="ticket-activity">
+            <small>{entry.author} · {dateLabel(entry.at.slice(0, 10))}</small>
+            <p className="ticket-comment">{entry.text}</p>
+          </div>)}
+          {editable && <form className="workspace-modal-form" onSubmit={(event) => {
+            event.preventDefault();
+            if (comment.trim()) void save({}, comment.trim());
+          }}>
+            <label>Add a comment<textarea className="form-control" rows={3} maxLength={2000} value={comment}
+              onChange={(event) => setComment(event.target.value)} /></label>
+            <div className="correction-footer">
+              <button className="btn btn-primary primary" disabled={busy || !comment.trim()}>Comment</button>
+            </div>
+          </form>}
+        </section>
+      </div>
+      <section className="panel ticket-detail-card workspace-modal-form">
+        <label>Status<select className="form-select" value={detail.status} disabled={!editable || busy}
+          onChange={(event) => save({ status: event.target.value as WorkspaceTicket["status"] })}>
+          <option value="open">Open</option><option value="in_progress">In progress</option><option value="resolved">Resolved</option>
+        </select></label>
+        <label>Assignee<select className="form-select" value={detail.assignee_id || (detail.assignee ? "current" : "")}
+          disabled={!editable || busy} onChange={(event) => save({ assignee_id: event.target.value || null })}>
+          <option value="">Unassigned</option>
+          {detail.assignee && !team.some((person) => person.id === detail.assignee_id) &&
+            <option value={detail.assignee_id || "current"} disabled>{detail.assignee}</option>}
+          {team.map((person) => <option key={person.id} value={person.id}>{person.name}</option>)}
+        </select></label>
+        <label>Priority<select className="form-select" value={detail.priority} disabled={!editable || busy}
+          onChange={(event) => save({ priority: event.target.value as WorkspaceTicket["priority"] })}>
+          <option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="urgent">Urgent</option>
+        </select></label>
+        <label>Due<input className="form-control" type="date" value={detail.due || ""} disabled={!editable || busy}
+          onChange={(event) => save({ due: event.target.value })} /></label>
+        <small>Last updated {dateLabel((detail.updated_at || detail.created_at).slice(0, 10))}</small>
+      </section>
+    </div>
+  </div>;
+}
+
+function TicketMetric({ tone, label, value, note }: { tone: string; label: string; value: string | number; note: string }) {
+  return <article className={`ticket-metric ${tone}`}><span>{label}</span><strong>{value}</strong><small>{note}</small></article>;
+}
+
 function PostPreview({ post }: { post: Post }) {
   const youtubeThumbnail = post.platform === "youtube" && post.external_id
     ? `https://i.ytimg.com/vi/${encodeURIComponent(post.external_id)}/hqdefault.jpg`
@@ -1784,7 +2285,7 @@ function AlertNegativePosts({ day }: { day: string }) {
           const contentExpanded = expandedPosts.has(post._id);
           return (
             <article className="post-row" key={post._id}>
-              <div>
+              <div className="post-row-body">
                 <div className="post-author">
                   <span className={"mini-platform " + post.platform}>
                     <PlatformIcon platform={post.platform} />
@@ -1856,6 +2357,11 @@ function AlertNegativePosts({ day }: { day: string }) {
 }
 
 function Feed({
+  topic,
+  onClearTopic,
+  canCorrect,
+  canRaiseTicket,
+  onCorrected,
   platform,
   revision,
   defaultDay,
@@ -1865,6 +2371,11 @@ function Feed({
   onExpand,
   highlightKeywords,
 }: {
+  topic: string;
+  onClearTopic: () => void;
+  canCorrect: boolean;
+  canRaiseTicket: boolean;
+  onCorrected: () => void;
   platform: string;
   revision: number;
   defaultDay: string;
@@ -1886,15 +2397,32 @@ function Feed({
   const [expandedPosts, setExpandedPosts] = useState<Set<string>>(
     () => new Set(),
   );
+  const [ticketedPosts, setTicketedPosts] = useState<Set<string>>(() => {
+    const suffixes = readWorkspaceTickets().map((ticket) => ticket.id.split("-").pop() || "");
+    return new Set(suffixes);
+  });
+  const [selectedPosts, setSelectedPosts] = useState<Set<string>>(() => new Set());
+  const [replyPost, setReplyPost] = useState<Post | null>(null);
+  const [correctingPost, setCorrectingPost] = useState<Post | null>(null);
+  const [ticketPost, setTicketPost] = useState<Post | null>(null);
+  useEffect(() => {
+    let active = true;
+    json("/tickets").then((tickets: WorkspaceTicket[]) => {
+      if (active) setTicketedPosts((current) => new Set([
+        ...current, ...tickets.map((ticket) => ticket.post_id || ticket.id),
+      ]));
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, []);
   const pageSize = compact ? 10 : 20;
   useEffect(() => {
     const t = setTimeout(() => setTerm(q), 300);
     return () => clearTimeout(t);
   }, [q]);
-  useEffect(() => setPage(1), [platform, term, sentiment, sort, day]);
+  useEffect(() => setPage(1), [platform, term, sentiment, sort, day, topic]);
   useEffect(
     () => setExpandedPosts(new Set()),
-    [platform, term, sentiment, sort, page, day],
+    [platform, term, sentiment, sort, page, day, topic],
   );
   useEffect(() => {
     let active = true;
@@ -1910,6 +2438,7 @@ function Feed({
     if (platform) p.set("platform", platform);
     if (sentiment) p.set("sentiment", sentiment);
     if (day) p.set("day", day);
+    if (topic) p.set("topic", topic);
     json("/posts?" + p)
       .then((p) => active && setPosts(p))
       .catch((e) => active && setError(e.message))
@@ -1921,7 +2450,7 @@ function Feed({
       active = false;
       finishLoading();
     };
-  }, [platform, term, sentiment, sort, page, revision, day, beginLoading, pageSize]);
+  }, [platform, term, sentiment, sort, page, revision, day, beginLoading, pageSize, topic]);
   return (
     <section className="panel feed">
       <div className="panel-title">
@@ -1935,13 +2464,15 @@ function Feed({
                 : "Posts unavailable"}
           </p>
         </div>
-        {compact && (
-          <button className="text-button" onClick={onExpand}>
-            View all posts
-            <ArrowUpRight size={15} />
-          </button>
-        )}
+        <button className="text-button" onClick={onExpand}>
+          {compact ? "View all posts" : "Compact view"}
+          <ArrowUpRight size={15} />
+        </button>
       </div>
+      {topic && <div className="feed-topic-filter">
+        <span>Topic: <strong>{topic}</strong></span>
+        <button type="button" onClick={onClearTopic}>Clear topic</button>
+      </div>}
       <div className="feed-controls">
         <label className="search">
           <Search size={17} />
@@ -2000,9 +2531,19 @@ function Feed({
             const contentExpandable =
               p.content.length > 300 || p.content.split(/\r?\n/).length > 3;
             const contentExpanded = expandedPosts.has(p._id);
+            const hasTicket = ticketedPosts.has(p._id) || ticketedPosts.has(p._id.slice(-8));
             return (
-            <article className="post-row" key={p._id}>
-              <div>
+            <article className={`post-row ${selectedPosts.has(p._id) ? "selected" : ""}`} key={p._id}>
+              <label className="post-select" title="Select post">
+                <input type="checkbox" checked={selectedPosts.has(p._id)}
+                  aria-label={`Select post by ${p.author}`}
+                  onChange={() => setSelectedPosts((current) => {
+                    const next = new Set(current);
+                    if (next.has(p._id)) next.delete(p._id); else next.add(p._id);
+                    return next;
+                  })} />
+              </label>
+              <div className="post-row-body">
                 <div className="post-author">
                   <span className={"mini-platform " + p.platform}>
                     <PlatformIcon platform={p.platform} />
@@ -2025,9 +2566,7 @@ function Feed({
                 >
                   <HighlightedText text={p.content} keywords={highlightKeywords} />
                 </p>
-                {(contentExpandable ||
-                  (p.url && /^https:\/\//.test(p.url))) && (
-                  <div className="post-actions">
+                <div className="post-actions">
                     {p.url && /^https:\/\//.test(p.url) && (
                       <a href={p.url} target="_blank" rel="noreferrer">
                         Open original
@@ -2051,8 +2590,27 @@ function Feed({
                         {contentExpanded ? "Show less" : "More"}
                       </button>
                     )}
+                    <span className="post-action-icons">
+                    {canCorrect && p.sentiment && (
+                      <button type="button" className="post-icon-action"
+                        title="Report Incorrect AI Classification"
+                        aria-label="Report Incorrect AI Classification"
+                        onClick={() => setCorrectingPost(p)}>
+                        <Flag size={14} />
+                      </button>
+                    )}
+                    <button type="button" className="post-icon-action" title="Draft a reply with AI"
+                      aria-label="Draft a reply with AI" onClick={() => setReplyPost(p)}>
+                      <Bolt size={14} />
+                    </button>
+                    {canRaiseTicket && <button type="button" className="post-icon-action" disabled={hasTicket}
+                      title={hasTicket ? "Ticket raised" : "Raise ticket"}
+                      aria-label={hasTicket ? "Ticket raised" : "Raise ticket"}
+                      onClick={() => setTicketPost(p)}>
+                      <Ticket size={14} />
+                    </button>}
+                    </span>
                   </div>
-                )}
               </div>
               <div>
                 {p.sentiment ? (
@@ -2096,6 +2654,16 @@ function Feed({
           })}
         </div>
       )}
+      {selectedPosts.size > 0 && (
+        <div className="post-selection-bar"><strong>{selectedPosts.size} selected</strong>
+          <button type="button" onClick={() => setSelectedPosts(new Set())}>Clear</button>
+        </div>
+      )}
+      {replyPost && <ReplyDraftModal post={replyPost} close={() => setReplyPost(null)} />}
+      {correctingPost && <ClassificationCorrectionModal post={correctingPost}
+        close={() => setCorrectingPost(null)} onSaved={onCorrected} />}
+      {ticketPost && <RaiseTicketModal post={ticketPost} close={() => setTicketPost(null)}
+        onCreated={() => setTicketedPosts((current) => new Set(current).add(ticketPost._id))} />}
       {posts && posts.total > pageSize && (
         <div className="pagination">
           <span>
@@ -2138,6 +2706,107 @@ function HighlightedText({ text, keywords }: { text: string; keywords: string[] 
   )}</>;
 }
 
+function ClassificationCorrectionModal({ post, close, onSaved }: {
+  post: Post; close: () => void; onSaved: () => void;
+}) {
+  const feedback = post.classification_feedback;
+  const [label, setLabel] = useState(post.sentiment?.label || "neutral");
+  const [relevance, setRelevance] = useState<string>(feedback?.relevance || "relevant");
+  const [reason, setReason] = useState(feedback?.reason || "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const options = (values: string[], current: string, select: (value: string) => void) => (
+    <div className="correction-options">
+      {values.map((value) => <button type="button" key={value}
+        className={current === value ? "btn btn-primary primary" : "btn btn-outline-secondary"}
+        aria-pressed={current === value} onClick={() => select(value)}>{value}</button>)}
+    </div>
+  );
+  return (
+    <Modal title="Correct AI Classification" close={close}>
+      <form className="classification-correction" onSubmit={async (event) => {
+        event.preventDefault();
+        setBusy(true);
+        setError("");
+        try {
+          await json(`/posts/${post._id}/classification`, {
+            method: "PUT",
+            body: JSON.stringify({ label, severity: feedback?.severity || null, relevance, reason: reason.trim() }),
+          });
+          onSaved();
+          close();
+        } catch (e) {
+          setError((e as Error).message);
+        } finally {
+          setBusy(false);
+        }
+      }}>
+        <p className="correction-original">
+          <strong>AI said </strong>{(feedback?.original_label || post.sentiment?.label || "pending").toUpperCase()}
+        </p>
+        <fieldset><legend>Correct sentiment</legend>
+          {options(["positive", "negative", "neutral", "mixed"], label, setLabel)}
+        </fieldset>
+        <fieldset><legend>Relevance</legend>
+          {options(["relevant", "noise"], relevance, setRelevance)}
+        </fieldset>
+        <label>Correction note (optional)
+          <input className="form-control" value={reason} maxLength={300}
+            onChange={(event) => setReason(event.target.value)} />
+        </label>
+        <p>Relevant corrections are reused when the same post text appears again.</p>
+        {error && <p className="error" role="alert">{error}</p>}
+        <div className="correction-footer">
+          <button type="button" onClick={close}>Cancel</button>
+          <button type="submit" className="btn btn-primary primary" disabled={busy}>
+            {busy ? "Saving…" : "Submit correction"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+type ReplyDraft = { style: "factual" | "punchy" | "emotional"; text: string };
+
+function ReplyDraftModal({ post, close }: { post: Post; close: () => void }) {
+  const [replies, setReplies] = useState<ReplyDraft[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const generate = async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const data = await json(`/posts/${post._id}/replies`, { method: "POST" });
+      setReplies(data.replies || []);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+  return (
+    <Modal title={`Reply to this ${names[post.platform] || "post"}`} close={close}>
+      <div className="reply-generator">
+        <p className="muted">Generate factual, punchy and emotional drafts in the post's language.</p>
+        <button type="button" className="btn btn-primary primary" disabled={loading} onClick={generate}>
+          <Bolt size={16} />{loading ? "Generating…" : "Generate 3 replies"}
+        </button>
+        {error && <p className="error">{error}</p>}
+        {replies.map((reply) => (
+          <article className={`reply-card ${reply.style}`} key={reply.style}>
+            <header><strong>{reply.style}</strong><span>{reply.text.length} chars</span></header>
+            <p>{reply.text}</p>
+            <button type="button" onClick={() => navigator.clipboard.writeText(reply.text)}>
+              <Copy size={14} /> Copy
+            </button>
+          </article>
+        ))}
+      </div>
+    </Modal>
+  );
+}
+
 function Modal({
   title,
   close,
@@ -2155,6 +2824,7 @@ function Modal({
   }, []);
   return (
     <dialog
+      className="workspace-dialog"
       ref={ref}
       onCancel={close}
       onClick={(e) => {
@@ -2173,6 +2843,246 @@ function Modal({
     </dialog>
   );
 }
+const workspaceDateTime = (value: string) => new Date(value).toLocaleString("en-IN", {
+  dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata",
+});
+
+async function downloadWorkspaceFile(path: string, filename: string, method = "GET") {
+  const response = await api(path, { method });
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function ReportsPage() {
+  type SavedReport = {
+    _id: string; created_at: string; filename: string; period: string; format: string; sentiment: string;
+    totals: Record<string, number>;
+  };
+  const [rows, setRows] = useState<SavedReport[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const refresh = React.useCallback(() => json("/reports").then(setRows)
+    .catch((e: Error) => setError(e.message)), []);
+  useEffect(() => { void refresh(); }, [refresh]);
+  return <div className="workspace-tool">
+    <form className="panel tool-filters" onSubmit={async (event) => {
+      event.preventDefault();
+      const fields = new FormData(event.currentTarget);
+      const period = String(fields.get("period"));
+      const format = String(fields.get("format"));
+      const sentiment = String(fields.get("sentiment"));
+      setBusy(true);
+      setError("");
+      try {
+        await downloadWorkspaceFile(`/reports?period=${period}&format=${format}&sentiment=${sentiment}`,
+          `garudadrishti-${period}-${sentiment}.${format}`, "POST");
+        await refresh();
+      } catch (e) { setError((e as Error).message); }
+      finally { setBusy(false); }
+    }}>
+      <label>Period<select className="form-select" name="period" defaultValue="weekly">
+        <option value="daily">Today</option><option value="weekly">Last 7 days</option><option value="monthly">Last 30 days</option>
+      </select></label>
+      <label>Sentiment<SentimentSelect name="sentiment" all="all" /></label>
+      <label>Format<select className="form-select" name="format"><option value="pdf">PDF</option><option value="csv">CSV</option></select></label>
+      <button className="btn btn-primary primary" disabled={busy}>{busy ? "Generating…" : "Generate report"}</button>
+    </form>
+    {error && <p className="error" role="alert">{error}</p>}
+    <section className="panel tool-table"><h2>Report history</h2>
+      {!rows?.length ? <p className="empty">{rows ? "No saved reports yet." : "Loading reports…"}</p> :
+        <table><thead><tr><th>Generated (IST)</th><th>Period</th><th>Sentiment filter</th><th>Classified posts</th><th>File</th></tr></thead>
+          <tbody>{rows.map((row) => <tr key={row._id}>
+            <td>{workspaceDateTime(row.created_at)}</td><td>{row.period}</td><td>{row.sentiment}</td>
+            <td>{num(row.sentiment === "all" ? Object.values(row.totals).reduce((a, b) => a + b, 0) : row.totals[row.sentiment] || 0)}</td>
+            <td><button disabled={busy} type="button" onClick={() => {
+              setError("");
+              void downloadWorkspaceFile(`/reports/${row._id}`, row.filename).catch((e: Error) => setError(e.message));
+            }}>Download {row.format.toUpperCase()}</button></td>
+          </tr>)}</tbody></table>}
+    </section>
+  </div>;
+}
+
+function ActivityLogPage({ admin }: { admin: boolean }) {
+  type AuditRow = {
+    _id: string; timestamp: string; actor: string | null; action: string; meta?: Record<string, string>;
+    source?: { platform?: string; text?: string; url?: string } | null;
+  };
+  const [rows, setRows] = useState<AuditRow[] | null>(null);
+  const [error, setError] = useState("");
+  const refresh = React.useCallback(() => {
+    setError("");
+    return json("/activity").then(setRows).catch((e: Error) => setError(e.message));
+  }, []);
+  useEffect(() => { if (admin) void refresh(); }, [admin, refresh]);
+  if (!admin) return <div className="panel empty">Activity Log is available to workspace admins.</div>;
+  return <section className="panel tool-table">
+    <header><h2>Recent activity</h2><button type="button" onClick={refresh}>Refresh</button></header>
+    {error && <p className="error" role="alert">{error}</p>}
+    {!rows?.length ? <p className="empty">{rows ? "No workspace changes recorded yet." : "Loading activity…"}</p> :
+      <table><thead><tr><th>When (IST)</th><th>User</th><th>Action</th><th>Change</th><th>Source</th></tr></thead>
+        <tbody>{rows.map((row) => <tr key={row._id}>
+          <td>{workspaceDateTime(row.timestamp)}</td><td>{row.actor || "Unavailable"}</td>
+          <td>{row.action === "posts.correct_classification" ? "Classification correction" : row.action.replaceAll(".", " ")}</td>
+          <td>{row.meta?.label ? `${row.meta.previous_label || "Pending"} → ${row.meta.label}`
+            : [row.meta?.title || row.meta?.ticket_id || row.meta?.post_id || row.meta?.period, row.meta?.status].filter(Boolean).join(" · ") || "—"}
+            {row.meta?.reason && <small>{row.meta.reason}</small>}</td>
+          <td>{row.source ? <>
+            <strong>{names[row.source.platform || ""] || row.source.platform}</strong>
+            {row.source.text && <small>{row.source.text}</small>}
+            {row.source.url && /^https?:\/\//i.test(row.source.url) &&
+              <a href={row.source.url} target="_blank" rel="noreferrer">Open original <ArrowUpRight size={12} /></a>}
+          </> : "—"}</td>
+        </tr>)}</tbody></table>}
+  </section>;
+}
+
+function SentimentSelect({ name, all = "" }: { name: string; all?: string }) {
+  return <select className="form-select" name={name}>
+    <option value={all}>All sentiments</option>
+    <option value="positive">Positive</option><option value="negative">Negative</option>
+    <option value="neutral">Neutral</option><option value="mixed">Mixed</option>
+  </select>;
+}
+
+function PostSearchPage({ radar, projects, project }: {
+  radar: boolean; projects: { id: string; label: string }[]; project: string;
+}) {
+  const initial = radar ? "hours=24&metric=engagement&noise=exclude" : "";
+  const [query, setQuery] = useState<string | null>(radar ? initial : null);
+  const [revision, setRevision] = useState(0);
+  const [page, setPage] = useState(1);
+  const [rows, setRows] = useState<{ items: Post[]; total: number } | null>(null);
+  const [error, setError] = useState("");
+  const form = React.useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    if (query === null) return;
+    let active = true;
+    setRows(null);
+    setError("");
+    const params = new URLSearchParams(query);
+    params.set("page", String(page));
+    json("/explore?" + params).then((payload) => { if (active) setRows(payload); })
+      .catch((e: Error) => { if (active) setError(e.message); });
+    return () => { active = false; };
+  }, [query, revision, page]);
+  return <div className="workspace-tool">
+    <form ref={form} className="panel tool-filters" onSubmit={(event) => {
+      event.preventDefault();
+      const params = new URLSearchParams();
+      new FormData(event.currentTarget).forEach((value, key) => { if (value) params.set(key, String(value)); });
+      params.set("metric", radar ? "engagement" : "likes");
+      setPage(1);
+      setQuery(params.toString());
+      setRevision((count) => count + 1);
+    }}>
+      {!radar && <>
+        <label>Search text<input className="form-control" name="q" maxLength={200} placeholder="Keyword, phrase, hashtag" /></label>
+        <label>Author / handle<input className="form-control" name="author" maxLength={100} placeholder="@username" /></label>
+        <label>Project<select className="form-select" name="project" defaultValue={project}>
+          <option value="all">All projects</option>
+          {projects.filter((item) => item.id !== "all").map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+        </select></label>
+      </>}
+      <label>Platform<select className="form-select" name="platform">
+        <option value="">All platforms</option>
+        {["facebook", "instagram", "x", "youtube", "news", "reddit"].map((key) => <option key={key} value={key}>{names[key]}</option>)}
+      </select></label>
+      <label>Timeframe<select className="form-select" name="hours" defaultValue={radar ? "24" : "168"}>
+        <option value="24">Last 24 hours</option><option value="168">Last 7 days</option>
+        <option value="720">Last 30 days</option><option value="all">All time</option>
+      </select></label>
+      <label>Sentiment<SentimentSelect name="sentiment" /></label>
+      <label>{radar ? "Minimum interactions" : "Minimum likes"}
+        <input className="form-control" name="minimum" type="number" min={0} defaultValue={0} />
+      </label>
+      {radar && <label>Noise<select className="form-select" name="noise">
+        <option value="exclude">Hide noise</option><option value="include">Include noise</option><option value="only">Noise only</option>
+      </select></label>}
+      <label>Sort<select className="form-select" name="sort">
+        <option value="latest">Latest</option><option value="likes">Most likes</option><option value="engagement">Most interactions</option>
+      </select></label>
+      <button className="btn btn-primary primary">{radar ? "Apply filters" : "Search"}</button>
+      <button type="button" onClick={() => {
+        form.current?.reset();
+        setPage(1); setRows(null); setError(""); setQuery(radar ? initial : null); setRevision((n) => n + 1);
+      }}>Reset</button>
+    </form>
+    <section className="panel tool-table">
+      {error ? <p className="error" role="alert">{error}</p> : !rows?.items.length ?
+        <p className="empty">{query === null ? "Set filters and click Search." : rows ? "No posts match these filters." : "Loading posts…"}</p> :
+        <><h2>{num(rows.total)} matching posts</h2>
+          {rows.items.map((post) => <article className="tool-post" key={post._id}>
+            <strong>{post.author}</strong> <small>{names[post.platform]}</small>
+            <PostInlineMeta post={post} />
+            <p>{post.content}</p>
+            {/^https?:\/\//i.test(post.url || "") && <a href={post.url} target="_blank" rel="noreferrer">Open original <ArrowUpRight size={12} /></a>}
+          </article>)}
+          {rows.total > 20 && <div className="pagination">
+            <span>Page {page}</span>
+            <button disabled={page <= 1} onClick={() => setPage((n) => n - 1)}>Previous</button>
+            <button disabled={page >= 10000 || page * 20 >= rows.total} onClick={() => setPage((n) => n + 1)}>Next</button>
+          </div>}
+        </>}
+    </section>
+  </div>;
+}
+
+function KnowledgePage({ admin }: { admin: boolean }) {
+  type Source = { _id: string; title: string; kind: string; text: string; created_at: string };
+  const [rows, setRows] = useState<Source[] | null>(null);
+  const [kind, setKind] = useState("text");
+  const [query, setQuery] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const refresh = React.useCallback((q = "") => {
+    setError("");
+    return json("/knowledge?" + new URLSearchParams({ q })).then(setRows).catch((e: Error) => setError(e.message));
+  }, []);
+  useEffect(() => { void refresh(); }, [refresh]);
+  return <div className="workspace-tool">
+    {admin && <form className="panel tool-filters knowledge-add" onSubmit={async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      setBusy(true); setError("");
+      try {
+        await json("/knowledge", { method: "POST", body: new FormData(form) });
+        form.reset();
+        setKind("text"); setQuery("");
+        await refresh();
+      } catch (e) { setError((e as Error).message); }
+      finally { setBusy(false); }
+    }}>
+      <label>Source type<select name="kind" className="form-select" value={kind} onChange={(e) => setKind(e.target.value)}>
+        <option value="text">Paste text</option><option value="link">Add link</option><option value="pdf">Upload PDF</option>
+      </select></label>
+      <label>Title<input name="title" className="form-control" required maxLength={150} /></label>
+      {kind === "text" && <label>Reference text<textarea name="text" className="form-control" required maxLength={30000} rows={4} /></label>}
+      {kind === "link" && <label>Reference URL<input name="text" type="url" className="form-control" required /></label>}
+      {kind === "pdf" && <label>PDF (up to 2 MB, first 10 pages)<input name="file" type="file" accept=".pdf,application/pdf" className="form-control" required /></label>}
+      <button className="btn btn-primary primary" disabled={busy}>{busy ? "Saving…" : "Add source"}</button>
+    </form>}
+    {error && <p className="error" role="alert">{error}</p>}
+    <section className="panel tool-table">
+      <header><h2>Reference library</h2>
+        <form className="tool-inline" onSubmit={(e) => { e.preventDefault(); void refresh(query); }}>
+          <input aria-label="Search knowledge" className="form-control" value={query} maxLength={150} onChange={(e) => setQuery(e.target.value)} />
+          <button>Search</button>
+        </form>
+      </header>
+      {rows?.length ? rows.map((row) => <details className="tool-post" key={row._id}>
+        <summary><strong>{row.title}</strong> <small>{row.kind.toUpperCase()} · {workspaceDateTime(row.created_at)}</small></summary>
+        {row.kind === "link" && /^https?:\/\//i.test(row.text) ?
+          <a href={row.text} target="_blank" rel="noreferrer">Open source <ArrowUpRight size={12} /></a> : <p>{row.text}</p>}
+      </details>) : <p className="empty">{rows ? "No matching sources." : "Loading sources…"}</p>}
+    </section>
+  </div>;
+}
+
 function ReportModal({ close }: { close: () => void }) {
   const beginLoading = React.useContext(GlobalLoadingContext);
   const [period, setPeriod] = useState("daily"),

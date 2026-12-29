@@ -1,6 +1,7 @@
 """Local multilingual sentiment with Gemini target-stance verification."""
 import asyncio
 import html
+from hashlib import sha256
 import math
 import re
 import threading
@@ -80,6 +81,69 @@ _COMPASSION_CRITICISM_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_DIRECT_TARGET_CRITICISM_PATTERN = re.compile(
+    r'(?:अब\s+भरो|फिर\s+भरो).{0,50}(?:बिजली\s*)?बिल|'
+    r'(?:125\s*(?:यूनिट|unit).{0,45}(?:छोड़|वापस|खत्म|बंद))|'
+    r'(?:भ्रष्ट\s+सरकार|अनपढ़\s+मुख्यमंत्री|सरकार\s+नाकाम|मुख्यमंत्री\s+विफल)|'
+    r'(?:काम\s+खत्म|सवालों?\s+के\s+घेरे|के\s+खिलाफ\s+मोर्चा|'
+    r'जादू[!！?？]?).{0,80}(?:सम्राट|मुख्यमंत्री|सरकार)|'
+    r'(?:samrat\s*(?:choudhary|chaudhary)).{0,80}(?:mock|fail|critici|question|bill)',
+    re.IGNORECASE | re.DOTALL,
+)
+
+_BIHAR_PUBLIC_NEGATIVE = re.compile(
+    r'नकली\s*खाद.{0,80}(?:परेशान|बर्बाद|नुकसान)|'
+    r'शराब\s*तस्करों\s*का\s*आतंक|घूसखोर\s*(?:दारोगा|दरोगा)|'
+    r'रिश्वत\s*लेते.{0,60}(?:गिरफ्तार|गिरफ्तारी)|सुरक्षा\s*में\s*(?:बड़ी\s*)?चूक|'
+    r'नीतिगत\s*चूक|स्वच्छ\s*बिहार\s*अभियान\s*फेल|'
+    r'स्मार्ट\s*मीटर.{0,80}झटका|अन्याय\s*है|कुछ\s*काम\s*भी\s*कीजिए|'
+    r'बोलती\s*बंद|स्कूल.{0,75}(?:झाड़-फूंक|झाड़फूंक)|'
+    r'police.{0,30}(?:bribery|corruption|attacked)|(?:school|headmaster).{0,100}exorcism',
+    re.I,
+)
+_VIGILANCE_RESPONSE = re.compile(r'निगरानी\s*(?:का\s*(?:एक्शन|ऐक्शन)|टीम\s*की\s*कार्रवाई)')
+_BIHAR_REVIEW_CUES = re.compile(
+    r'भ्रष्टाचार|घोटाला|ठगी|फसल.{0,25}(?:नुकसान|बर्बाद)|'
+    r'लाभार्थी|राहत\s*मिली|उपलब्धि|\b(?:corruption|scam|hardship|achievement)\b', re.I,
+)
+_BIHAR_PUBLIC_POSITIVE = re.compile(
+    r'(?:मुफ्त|मुफ़्त|फ्री)\s*(?:इलाज|कोचिंग)|100%\s*तक\s*छूट|'
+    r'जाम\s*से\s*मिलेगी\s*मुक्ति|सफर\s*होगा\s*आसान|'
+    r'जीते?\s*रजत\s*पदक|राष्ट्रीय\s*पहचान\s*दिलाने|'
+    r'निवेश\s*करेगी|मिलेगा\s*फायदा|ऑपरेशन\s*की\s*सुविधा|'
+    r'लंगर\s*में\s*की\s*सेवा|कानून\s*का\s*राज\s*चलेगा',
+    re.I,
+)
+
+
+def bihar_neutral_review(text: str, platform: str) -> tuple[str, str] | None:
+    """Use clear public-impact cues on the headline or lead, not on boilerplate."""
+    lead = text.strip().splitlines()[0][:400].split(' | ', 1)[0].strip() if text.strip() else ''
+    if not lead:
+        return None
+    if platform != 'news' and not (detect_targets(lead) or re.search(r'bihar|बिहार', lead, re.I)):
+        return None
+    # A denial or an explicit question about a benefit is not evidence of success.
+    positive = _BIHAR_PUBLIC_POSITIVE.search(lead)
+    if positive and (re.search(r'[?？]|(?:^|\s)नहीं(?:\s|$)|\bnot\b', lead, re.I)):
+        positive = None
+    negative = _BIHAR_PUBLIC_NEGATIVE.search(lead)
+    if negative and _VIGILANCE_RESPONSE.search(lead):
+        return 'mixed', 'The headline foregrounds both corruption and a successful vigilance response.'
+    if positive and negative:
+        return None
+    if negative:
+        return 'negative', 'The headline reports direct criticism, misconduct, or a public-safety or service failure.'
+    if positive:
+        return 'positive', 'The headline reports a concrete public benefit, improvement, or achievement.'
+    return None
+
+
+def correction_text_key(text: str) -> str:
+    normalized = re.sub(r'https?://\S+', '', html.unescape(text)).casefold()
+    normalized = ' '.join(normalized.split())
+    return sha256(normalized.encode()).hexdigest() if normalized else ''
+
 _ROMAN_HINDI = {
     'aaj', 'ab', 'accha', 'achha', 'bahut', 'bas', 'bhai', 'bihar', 'hai',
     'hain', 'hoga', 'ka', 'ke', 'ki', 'ko', 'kya', 'mein', 'mera', 'nahi',
@@ -108,15 +172,14 @@ def detect_targets(text: str) -> list[str]:
     if re.search(r'bihar\s*(?:government|govt)|government\s+of\s+bihar|\u092c\u093f\u0939\u093e\u0930\s*\u0938\u0930\u0915\u093e\u0930|'
                  r'#bihar_?(?:government|govt)|#\u092c\u093f\u0939\u093e\u0930\u0938\u0930\u0915\u093e\u0930', text, re.I):
         targets.append('bihar_government')
+    if re.search(r'(?:bihar|बिहार).{0,40}(?:\bnda\b|एनडीए)|'
+                 r'(?:\bnda\b|एनडीए).{0,40}(?:bihar|बिहार)|#(?:biharnda|ndabihar)\b', text, re.I):
+        targets.append('bihar_nda')
     return targets
 
 
 def apply_target_context(text: str, result: Result, verifier_gate: float = 0.80) -> Result:
-    """Route target-ambiguous overall-tone results to Gemini.
-
-    Cardiff predicts overall tweet tone. Bad-news words must not become criticism
-    of a tracked Bihar political target merely because its hashtag is present.
-    """
+    """Preserve clear framing and flag ambiguous attribution for verification."""
     result.language = detect_language(text)
     result.targets = detect_targets(text)
     without_hashtags = re.sub(r'#\S+', '', text)
@@ -133,10 +196,13 @@ def apply_target_context(text: str, result: Result, verifier_gate: float = 0.80)
         and not _TARGET_PATTERN.search(without_hashtags)
     )
     attribution_risk = bool(_ATTRIBUTION_RISK_PATTERN.search(without_hashtags))
-    needs_target_verification = (
-        not result.targets
-        or (result.sentiment != 'neutral' and (target_only_in_hashtag or attribution_risk))
-    )
+    if (result.sentiment == 'neutral' and result.targets
+            and _DIRECT_TARGET_CRITICISM_PATTERN.search(without_hashtags)):
+        result.sentiment = 'negative'
+        result.confidence = max(result.confidence, .88)
+        result.reason = 'Direct mockery or policy criticism of a tracked target.'
+        return result
+    needs_target_verification = result.sentiment != 'neutral' and (target_only_in_hashtag or attribution_risk)
     if needs_target_verification:
         result.confidence = min(result.confidence, max(0, verifier_gate - 0.01))
         result.reason = 'Overall tone detected, but sentiment target is ambiguous; Gemini verification required.'
@@ -221,9 +287,14 @@ class Classifier:
                     result = apply_target_context(
                         original, result, c.hf_confidence_threshold,
                     )
-                    # HF measures overall tone. Every raw HF-negative must be
-                    # confirmed by Gemini before it can become a final label.
-                    result.requires_gemini = result.hf_label == 'negative'
+                    # Review ambiguous Bihar impact cues without sending every neutral to Gemini.
+                    lead = original.strip().splitlines()[0][:400]
+                    result.requires_gemini = result.hf_label == 'negative' or (
+                        result.sentiment == 'neutral'
+                        and bool(result.targets or re.search(r'bihar|बिहार|पटना|patna', lead, re.I))
+                        and bool(_BIHAR_REVIEW_CUES.search(lead))
+                        and bihar_neutral_review(lead, 'news') is None
+                    )
                     results.append(result)
             return results
 
@@ -245,8 +316,9 @@ class Classifier:
                 if result.hf_confidence is None:
                     result.hf_confidence = result.confidence
             verify = [i for i, result in enumerate(results)
-                      if (result.requires_gemini or result.sentiment == 'negative'
-                          or result.confidence < self.settings.hf_confidence_threshold)]
+                      if result.requires_gemini or (result.hf_label != 'neutral'
+                          and (result.sentiment == 'negative'
+                               or result.confidence < self.settings.hf_confidence_threshold))]
             if verify:
                 from .gemini_fallback import GeminiFallback
                 if self._gemini is None:
@@ -285,7 +357,7 @@ def classifier_status():
     engine = classifier()
     status = 'demo' if c.seed_mock_data else ('ready' if engine.status == 'pending' else engine.status)
     return {
-        'provider': 'Hugging Face screening + Gemini negative verifier',
+        'provider': 'Hugging Face screening + Gemini Bihar sentiment verifier',
         'status': status,
         'model': c.hf_model,
         'revision': c.hf_revision,
